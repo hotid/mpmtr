@@ -489,7 +489,7 @@ func (e *Enricher) loadIX() {
 		} else {
 			c.Tried, c.Err = now, err.Error()
 			setIXRefused(ixKey, now)
-			e.warnOnce("ix", "ix: PeeringDB download failed ("+c.Err+")"+instead(c.Fetched, tried, noIX))
+			e.warnOnce("ix", "ix: PeeringDB download failed ("+c.Err+")"+instead(c.Fetched, now, noIX))
 		}
 	case refused:
 		e.warnOnce("ix", "ix: PeeringDB download failed at "+tried.Format("15:04")+" ("+orRefused(c.Err)+")"+instead(c.Fetched, tried, noIX))
@@ -504,7 +504,7 @@ func (e *Enricher) loadIX() {
 				c.MembersTried, c.MembersErr = now, err.Error()
 				setIXRefused(memberKey, now)
 				e.warnOnce("ix-members", "ix: PeeringDB member list failed ("+c.MembersErr+")"+
-					instead(c.MembersFetched, tried, noMember))
+					instead(c.MembersFetched, now, noMember))
 			}
 		case refused:
 			e.warnOnce("ix-members", "ix: PeeringDB member list failed at "+tried.Format("15:04")+" ("+orRefused(c.MembersErr)+")"+

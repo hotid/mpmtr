@@ -241,6 +241,11 @@ func TestIXMembersUnavailable(t *testing.T) {
 	if note != "IX:DE-CIX Frankfurt" || !strings.Contains(warn, "member list failed") {
 		t.Fatalf("first run: note %q, warning %q", note, warn)
 	}
+	// The next try is an hour after this refusal, not after an earlier one.
+	if next := time.Now().Add(ixRetry).Format("15:04"); !strings.Contains(warn, "asked again after "+next) &&
+		!strings.Contains(warn, "asked again after "+time.Now().Add(ixRetry-time.Minute).Format("15:04")) {
+		t.Fatalf("first run: warning %q, want the next try at %s", warn, next)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "peeringdb-ix.json")); err != nil {
 		t.Fatal("the prefixes were not cached")
 	}
