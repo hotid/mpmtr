@@ -65,9 +65,9 @@ const (
 	numClasses
 )
 
-func (c Class) String() string {
-	return [...]string{"e2e", "incident", "refresh", "discovery", "census", "app"}[c]
-}
+func (c Class) String() string { return enumName(c, classNames) }
+
+var classNames = []string{"e2e", "incident", "refresh", "discovery", "census", "app"}
 
 // Outcome of a probe.
 type Outcome uint8
@@ -104,7 +104,7 @@ var outcomeNames = [...]string{"none", "syn_ack", "rst", "icmp_unreachable", "ti
 	"unexpected_reply", "local_error", "capture_impaired", "measurement_invalid", "skipped", "cancelled",
 	"icmp_time_exceeded", "destination_reached", "remote_state_conflict", "app_ok", "app_failed"}
 
-func (o Outcome) String() string { return outcomeNames[o] }
+func (o Outcome) String() string { return enumName(o, outcomeNames[:]) }
 
 // Valid reports whether the outcome counts in strict E2E statistics.
 func (o Outcome) Valid() bool {
@@ -141,7 +141,7 @@ const (
 
 var skipNames = [...]string{"", "global_pps", "endpoint_pps", "max_inflight", "flow_busy", "scheduler_lag", "yield_incident", "flow_invalid", "app_check", "yield_trace"}
 
-func (s SkipReason) String() string { return skipNames[s] }
+func (s SkipReason) String() string { return enumName(s, skipNames[:]) }
 
 // Config of the measurement core. All values are validated by the CLI.
 type Config struct {
@@ -213,6 +213,25 @@ type Config struct {
 	IncidentControls int
 }
 
+// MaxInflightCap bounds the number of probes in flight: the value derived
+// from the rates is clamped to it, and --max-inflight accepts no more.
+const MaxInflightCap = 1 << 20
+
+// derivedInflight is the number of probes in flight the rates imply:
+// PPS × timeout × 1.5 plus 16. It is computed in floating point and
+// clamped, so a huge or invalid PPS can neither overflow int nor make the
+// limit negative, which would silently stop every probe.
+func derivedInflight(pps float64, timeout time.Duration) int {
+	v := pps*timeout.Seconds()*1.5 + 16
+	if !(v > 16) { // NaN, negative, or below the minimum
+		return 16
+	}
+	if v > MaxInflightCap {
+		return MaxInflightCap
+	}
+	return int(v)
+}
+
 // Defaults fills unset thresholds with the documented defaults.
 func (c *Config) Defaults() {
 	set := func(p *int, v int) {
@@ -252,7 +271,9 @@ func (c *Config) Defaults() {
 	}
 	setf(&c.PPS, 1000)
 	setf(&c.EndpointPPS, 500)
-	set(&c.MaxInflight, int(c.PPS*c.Timeout.Seconds()*1.5)+16)
+	if c.MaxInflight <= 0 {
+		c.MaxInflight = derivedInflight(c.PPS, c.Timeout)
+	}
 	setf(&c.ResponderPPS, 100)
 	set(&c.DiscInitial, 32)
 	set(&c.DownAfter, 5)

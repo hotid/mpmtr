@@ -250,14 +250,26 @@ func (b *TokenBucket) Take(now int64) bool {
 
 // NextAt returns the time at which one token will be available.
 func (b *TokenBucket) NextAt(now int64) int64 {
+	return b.NextAtLevel(now, 1)
+}
+
+// NextAtLevel returns the time at which the bucket will hold at least level
+// tokens. A level above Burst can never be reached: the refill is capped at
+// Burst, so the answer is math.MaxInt64. Callers that wait for a level at or
+// below Burst (a blocking threshold) get a real time; a bucket without a rate
+// limit is always full enough.
+func (b *TokenBucket) NextAtLevel(now int64, level float64) int64 {
 	if b.Rate <= 0 {
 		return now
 	}
 	b.refill(now)
-	if b.tokens >= 1 {
+	if b.tokens >= level {
 		return now
 	}
-	return now + int64((1-b.tokens)*1e9/b.Rate) + 1
+	if level > b.Burst {
+		return math.MaxInt64
+	}
+	return now + int64((level-b.tokens)*1e9/b.Rate) + 1
 }
 
 // Tokens returns the current token count (refilled to now).

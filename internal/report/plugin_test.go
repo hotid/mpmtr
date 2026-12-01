@@ -28,12 +28,12 @@ func TestPluginColumn(t *testing.T) {
 	if col < 0 || flagsAt != col+n.width+1 || !strings.HasPrefix(hdr, strings.TrimSuffix(HopHeader, "FLAGS")) {
 		t.Fatalf("header %q", hdr)
 	}
-	hop := func(ip string, replies uint32) string {
+	hop := func(ip string, replies uint64) string {
 		return HopLineNote(core.HopSnap{TTL: 3, Kind: core.KindHop, Responder: netip.MustParseAddr(ip), Sent: 5, Replies: replies, Stale: true}, n, "", "AS64500 EXAMPLE")
 	}
 	for ip, want := range map[string]string{"192.0.2.1": "Ethernet1/2  stale AS64500 EXAMPLE", "192.0.2.2": "port-channe… stale AS64500 EXAMPLE",
 		"192.0.2.3": "             stale AS64500 EXAMPLE"} {
-		for _, replies := range []uint32{0, 5} {
+		for _, replies := range []uint64{0, 5} {
 			l := []rune(hop(ip, replies))
 			if got := string(l[col:]); got != want {
 				t.Errorf("%s (replies %d): %q, want %q", ip, replies, got, want)

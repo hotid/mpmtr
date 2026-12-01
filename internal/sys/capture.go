@@ -1,8 +1,10 @@
 package sys
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -163,6 +165,34 @@ func attachFilter(fd int, prog []bpf.RawInstruction) error {
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
 
+// Ring limits: the ring is sized from debug and test environment variables,
+// so a value that does not fit the kernel's uint32 fields, or a product
+// that overflows into a wrong mmap length, is an error and not a silent
+// wrap.
+const (
+	maxRingBlock  = 64 << 20 // one block
+	maxRingBlocks = 4096
+	maxRingBytes  = 1 << 30 // the whole ring
+)
+
+// ringSize checks a capture ring's geometry and returns its total length.
+func ringSize(blockSize, blockNr int) (int, error) {
+	page := os.Getpagesize()
+	if blockSize < page || blockSize%page != 0 || blockSize%tpFrameSize != 0 {
+		return 0, fmt.Errorf("ring block size %d: must be a multiple of the page size (%d) and of the %d-byte frame", blockSize, page, tpFrameSize)
+	}
+	if blockSize > maxRingBlock {
+		return 0, fmt.Errorf("ring block size %d: at most %d", blockSize, maxRingBlock)
+	}
+	if blockNr < 1 || blockNr > maxRingBlocks {
+		return 0, fmt.Errorf("ring blocks %d: from 1 to %d", blockNr, maxRingBlocks)
+	}
+	if blockSize > maxRingBytes/blockNr {
+		return 0, fmt.Errorf("ring of %d blocks of %d bytes: over the %d-byte limit", blockNr, blockSize, maxRingBytes)
+	}
+	return blockSize * blockNr, nil
+}
+
 // NewCapture opens the receiver.
 func NewCapture(o CaptureOpts) (*Capture, error) {
 	if o.BlockSize == 0 {
@@ -176,6 +206,10 @@ func NewCapture(o CaptureOpts) (*Capture, error) {
 	}
 	if o.Snaplen == 0 {
 		o.Snaplen = 384
+	}
+	ringLen, err := ringSize(o.BlockSize, o.BlockNr)
+	if err != nil {
+		return nil, err
 	}
 	proto := int(htons(unix.ETH_P_ALL))
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, proto)
@@ -201,13 +235,13 @@ func NewCapture(o CaptureOpts) (*Capture, error) {
 		c.Warnings = append(c.Warnings, fmt.Sprintf("capture SO_TIMESTAMPNS: %v (packet times may be taken later than arrival)", err))
 	}
 	req := unix.TpacketReq3{Block_size: uint32(o.BlockSize), Block_nr: uint32(o.BlockNr),
-		Frame_size: 2048, Frame_nr: uint32(o.BlockSize / 2048 * o.BlockNr), Retire_blk_tov: uint32(o.RetireTovMs)}
+		Frame_size: tpFrameSize, Frame_nr: uint32(o.BlockSize / tpFrameSize * o.BlockNr), Retire_blk_tov: uint32(o.RetireTovMs)}
 	if err := unix.SetsockoptTpacketReq3(fd, unix.SOL_PACKET, unix.PACKET_RX_RING, &req); err != nil {
 		return fail(fmt.Errorf("PACKET_RX_RING: %w", err))
 	}
-	ring, err := unix.Mmap(fd, 0, o.BlockSize*o.BlockNr, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED|unix.MAP_LOCKED)
+	ring, err := unix.Mmap(fd, 0, ringLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED|unix.MAP_LOCKED)
 	if err != nil {
-		ring, err = unix.Mmap(fd, 0, o.BlockSize*o.BlockNr, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+		ring, err = unix.Mmap(fd, 0, ringLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 		if err != nil {
 			return fail(fmt.Errorf("mmap ring: %w", err))
 		}
@@ -255,16 +289,86 @@ const (
 	sllIfindex = 4
 	sllHatype  = 8
 	sllPkttype = 10
+	sllLen     = 20 // sizeof(struct sockaddr_ll)
+	// tpMinFrame is TPACKET3_HDRLEN: the header and sockaddr_ll every
+	// frame starts with. TPACKET_V3 frames are of variable length
+	// (tp_next_offset), so this is only the smallest possible frame.
+	tpMinFrame = tpHdrLen + sllLen
 
 	tpStatusUser         = 1
 	tpStatusCsumNotReady = 1 << 3
 	tpStatusCsumValid    = 1 << 7
 	tpStatusTSSoftware   = 1 << 29
 	tpStatusTSRawHW      = 1 << 31
+
+	// tpFrameSize is the TPACKET_V3 request's frame size. TPACKET_V3
+	// packs frames of variable length into a block and ignores this
+	// field's layout role; it is kept for the ring request only.
+	tpFrameSize = 2048
 )
 
-func (c *Capture) u32(off int) uint32 { return *(*uint32)(unsafe.Pointer(&c.ring[off])) }
-func (c *Capture) u16(off int) uint16 { return *(*uint16)(unsafe.Pointer(&c.ring[off])) }
+// blockFrameCount reads the packet count of a TPACKET_V3 block header,
+// bounded by how many frames of the smallest possible size the block can
+// hold: TPACKET_V3 frames are packed back to back with variable length, so
+// this bound is loose and the per-frame checks do the real work.
+func blockFrameCount(blk []byte) (int, bool) {
+	n := int(binary.NativeEndian.Uint32(blk[bdNumPkts:]))
+	return n, n >= 0 && uint64(n) <= uint64(len(blk)/tpMinFrame)
+}
+
+// tpFrame is one packet frame of a TPACKET_V3 block, its fields read
+// after the checks of tpFrameAt.
+type tpFrame struct {
+	status  uint32
+	snap    int
+	mac     int
+	len     uint32
+	net     uint16
+	hatype  uint16
+	pkttype byte
+	ifindex int32
+	sec     uint32
+	nsec    uint32
+	data    []byte // the captured bytes; valid when dataOK
+	dataOK  bool
+}
+
+// tpNextOffset returns the offset of the frame after the one at off,
+// from its tp_next_offset (the variable length of the frame). ok=false
+// when that offset does not lie inside the block.
+func tpNextOffset(blk []byte, off int) (int, bool) {
+	next := int(binary.NativeEndian.Uint32(blk[off:]))
+	return off + next, next > 0 && next <= len(blk)-off
+}
+
+// tpFrameAt returns the frame at off in the block blk. Every field is
+// checked against the block's length before it is read: a corrupt block
+// header must not panic or read past the ring. ok=false means off is not
+// a frame of this block; dataOK=false means the frame's snaplen or header
+// length runs past the block.
+func tpFrameAt(blk []byte, off int) (tpFrame, bool) {
+	if off < 0 || off+tpMinFrame > len(blk) {
+		return tpFrame{}, false
+	}
+	f := tpFrame{
+		status:  binary.NativeEndian.Uint32(blk[off+tpStatus:]),
+		snap:    int(binary.NativeEndian.Uint32(blk[off+tpSnaplen:])),
+		mac:     int(binary.NativeEndian.Uint16(blk[off+tpMac:])),
+		len:     binary.NativeEndian.Uint32(blk[off+tpLen:]),
+		net:     binary.NativeEndian.Uint16(blk[off+tpNet:]),
+		hatype:  binary.NativeEndian.Uint16(blk[off+tpHdrLen+sllHatype:]),
+		pkttype: blk[off+tpHdrLen+sllPkttype],
+		ifindex: int32(binary.NativeEndian.Uint32(blk[off+tpHdrLen+sllIfindex:])),
+		sec:     binary.NativeEndian.Uint32(blk[off+tpSec:]),
+		nsec:    binary.NativeEndian.Uint32(blk[off+tpNsec:]),
+	}
+	end := uint64(off) + uint64(f.mac) + uint64(f.snap)
+	f.dataOK = f.snap > 0 && f.mac >= tpHdrLen && end <= uint64(len(blk))
+	if f.dataOK {
+		f.data = blk[off+f.mac : off+f.mac+f.snap]
+	}
+	return f, true
+}
 
 func (c *Capture) blockStatus(b int) *uint32 {
 	return (*uint32)(unsafe.Pointer(&c.ring[b*c.bsize+bdStatus]))
@@ -314,50 +418,58 @@ func (c *Capture) Run(sink Sink) error {
 			}
 			continue
 		}
-		base := c.cur * c.bsize
-		num := int(c.u32(base + bdNumPkts))
-		off := base + int(c.u32(base+bdFirstOff))
+		blk := c.ring[c.cur*c.bsize : (c.cur+1)*c.bsize]
+		num, ok := blockFrameCount(blk)
+		if !ok {
+			c.Malformed.Add(1) // more frames than the block can hold
+			num = 0
+		}
+		off := int(binary.NativeEndian.Uint32(blk[bdFirstOff:]))
 		for i := 0; i < num; i++ {
-			snap := int(c.u32(off + tpSnaplen))
-			status := c.u32(off + tpStatus)
-			mac := int(c.u16(off + tpMac))
-			sll := off + tpHdrLen
-			hatype := c.u16(sll + sllHatype)
-			pkttype := c.ring[sll+sllPkttype]
-			if off+mac+snap <= len(c.ring) && snap > 0 {
-				data := c.ring[off+mac : off+mac+snap]
-				outgoing := pkttype == unix.PACKET_OUTGOING
-				skip := outgoing || status&(tpStatusCsumNotReady|tpStatusCsumValid) != 0
+			f, ok := tpFrameAt(blk, off)
+			if !ok {
+				c.Malformed.Add(1) // the frame lies outside its block
+				break
+			}
+			if !f.dataOK {
+				c.Malformed.Add(1) // snaplen or header size past the frame
+			} else {
+				outgoing := f.pkttype == unix.PACKET_OUTGOING
+				skip := outgoing || f.status&(tpStatusCsumNotReady|tpStatusCsumValid) != 0
 				batch = append(batch, wire.Packet{})
 				p := &batch[len(batch)-1]
-				if err := wire.Parse(data, wire.ParseOpts{Hatype: hatype, SkipL4Checksum: skip}, p); err != nil {
+				if err := wire.Parse(f.data, wire.ParseOpts{Hatype: f.hatype, SkipL4Checksum: skip}, p); err != nil {
 					if c.Debug != nil {
-						c.Debug(fmt.Sprintf("parse err=%v hatype=%d pkttype=%d status=%#x snap=%d mac=%d net=%d", err, hatype, pkttype, status, snap, mac, c.u16(off+tpNet)))
+						c.Debug(fmt.Sprintf("parse err=%v hatype=%d pkttype=%d status=%#x snap=%d mac=%d net=%d", err, f.hatype, f.pkttype, f.status, f.snap, f.mac, f.net))
 					}
 					batch = batch[:len(batch)-1]
 					// A packet longer than the snap length (data of a real
 					// connection on our port, e.g. an application check) is
 					// cut short by design: never one of our replies.
-					truncated := int(c.u32(off+tpLen)) > snap && errors.Is(err, wire.ErrShort)
+					truncated := int(f.len) > f.snap && errors.Is(err, wire.ErrShort)
 					if !errors.Is(err, wire.ErrIrrelevant) && !truncated {
 						c.Malformed.Add(1)
 					}
 				} else {
 					p.Outgoing = outgoing
-					p.IfIndex = int32(*(*int32)(unsafe.Pointer(&c.ring[sll+sllIfindex])))
-					p.TS = int64(c.u32(off+tpSec))*1e9 + int64(c.u32(off+tpNsec))
+					p.IfIndex = f.ifindex
+					p.TS = int64(f.sec)*1e9 + int64(f.nsec)
 					p.TSKernel = true
 				}
 			}
-			if ts := int64(c.u32(off+tpSec))*1e9 + int64(c.u32(off+tpNsec)); ts > blockTS {
+			if ts := int64(f.sec)*1e9 + int64(f.nsec); ts > blockTS {
 				blockTS = ts
 			}
 			c.Packets.Add(1)
-			next := int(c.u32(off + tpNext))
-			if next == 0 {
+			if i == num-1 {
+				break // the last frame of the block
+			}
+			next, ok := tpNextOffset(blk, off)
+			if !ok {
+				c.Malformed.Add(1) // the next frame cannot lie in the block
 				break
 			}
-			off += next
+			off = next
 		}
 		atomic.StoreUint32(c.blockStatus(c.cur), 0) // TP_STATUS_KERNEL
 		c.cur = (c.cur + 1) % c.bnr

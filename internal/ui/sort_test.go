@@ -175,3 +175,21 @@ func TestSortServers(t *testing.T) {
 		t.Error("sorting the servers changed the flow table's order")
 	}
 }
+
+// A state or a view value the UI does not know must not panic: both are
+// drawn from a snapshot and from remembered selection, and the screen has
+// to survive. An unknown row state sorts as UNKNOWN.
+func TestRowRankAndViewNameOutOfRange(t *testing.T) {
+	if got := rowRank(core.RowState(250)); got != rowRank(core.RowUnknown) {
+		t.Errorf("an unknown row state ranks %d, want %d (UNKNOWN)", got, rowRank(core.RowUnknown))
+	}
+	if got := viewName(-1); got != "?" {
+		t.Errorf("view -1 shows as %q, want ?", got)
+	}
+	if got := viewName(numViews); got != "?" {
+		t.Errorf("view %d shows as %q, want ?", numViews, got)
+	}
+	if got := viewName(viewFlows); got != "flows" {
+		t.Errorf("view %d shows as %q, want flows", viewFlows, got)
+	}
+}

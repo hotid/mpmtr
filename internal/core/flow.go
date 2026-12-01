@@ -312,6 +312,7 @@ type Flow struct {
 
 	active    *Probe
 	burst     int // parallel discovery hop probes in flight
+	pending   int // probes sent and not finalized yet (all classes)
 	recent    [recentProbe]probeRec
 	recentPos int
 

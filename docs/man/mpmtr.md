@@ -116,9 +116,15 @@ Only discover the routes, print the route tree and the groups, exit.
 
 **--events** *FILE*  
 Write state changes as JSON lines to *FILE*; an existing file is
-appended to. **-** writes them to standard output and disables the
-interactive screen; it cannot be combined with **-r** or **--discover**,
-whose report goes there.
+appended to. A new file is created with mode 0600; a symbolic link is
+refused, since the file is often written by a root-run mpmtr. It is
+never truncated or rotated: rotate it yourself (a rename only moves the
+file mpmtr keeps writing to). **-** writes them to standard output and
+disables the interactive screen; it cannot be combined with **-r** or
+**--discover**, whose report goes there. The events are queued and
+written off the measurement path: if the file or the reader of standard
+output cannot keep up, events are dropped and counted. A failed write or
+dropped events are reported, and mpmtr exits with status 4.
 
 **--report-timeout** *D*  
 Deadline for report and discover mode (default 5m). When it is reached,
@@ -145,13 +151,15 @@ problem of a single 5-tuple (one LAG member, state on a middlebox). With
 **--sport-range** *A-B*  
 Source ports, used in order; at most this many ports are traced (default
 20000-20255; with **--anycast** 20000-22047). The same range gives the
-same ports and therefore the same paths in every run. If another
-**mpmtr** instance holds the default block, the next free block
-(20256-20511, ...) is taken and a note is printed; with an explicit
-range, **mpmtr** stops and names the PID of the holder.
+same ports and therefore the same paths in every run. A range is at most
+4096 ports wide. If another **mpmtr** instance holds the default block,
+the next free block (20256-20511, ...) is taken and a note is printed;
+with an explicit range, **mpmtr** stops and names the PID of the holder.
 
 **--src-ports** *LIST*  
-Explicit source ports, e.g. **20001,20007,20023**.
+Explicit source ports, e.g. **20001,20007,20023**. At most 4096 ports,
+and the lowest and the highest may be no more than 4096 apart: the block
+lock holds every port between them.
 
 **--max-ttl** *N*  
 Maximum TTL for traces (default 30). End-to-end probes are sent with TTL
@@ -174,22 +182,22 @@ same single router there (every 8th port still does). Off by default.
 ## Rate limits
 
 **--pps** *N*  
-Global probe rate (default 1000/s). End-to-end probes may use 90 % of
-it.
+Global probe rate (default 1000/s, at most 100000). End-to-end probes
+may use 90 % of it.
 
 **--endpoint-pps** *N*  
-Probe rate per endpoint (default 500/s); hop probes get what is left
-after the end-to-end demand.
+Probe rate per endpoint (default 500/s, at most 100000); hop probes get
+what is left after the end-to-end demand.
 
 **--responder-pps** *N*  
-Hop probes a second that one router gets (default 100/s). The limit is
-shared by all the endpoints measured: routers limit the rate of their
-ICMP answers themselves, and probes above it would go unanswered. A hop
-whose router has not answered yet is counted by its place: interface,
-gateway, TTL and previous hop.
+Hop probes a second that one router gets (default 100/s, at most
+100000). The limit is shared by all the endpoints measured: routers
+limit the rate of their ICMP answers themselves, and probes above it
+would go unanswered. A hop whose router has not answered yet is counted
+by its place: interface, gateway, TTL and previous hop.
 
 **--max-inflight** *N*  
-Probes in flight (default derived from the rates).
+Probes in flight (default derived from the rates, at most 1048576).
 
 ## Servers and applications
 
@@ -235,7 +243,8 @@ Firewall mark for the route lookup and **SO_MARK**; needs
 No reverse DNS (default).
 
 **--dns**  
-Reverse DNS names of the hops.
+Reverse DNS names of the hops. Their addresses are sent to the system
+resolver.
 
 **--no-quote-fallback**  
 Never match an ICMP reply whose quoted TCP sequence number differs from
@@ -252,7 +261,8 @@ The origin AS of the hop address, e.g. **AS15169 GOOGLE**, from the Team
 Cymru bulk whois (**whois.cymru.com**, TCP port 43, one query per batch
 of new hops). This sends the public hop addresses to that service;
 private, shared (CGNAT), link-local, documentation and reserved
-addresses are never sent.
+addresses are never sent. The connection is unencrypted: anyone on the
+path sees the addresses queried.
 
 **--ix**  
 <b>IX:</b><i>name</i> on a hop whose address is on an Internet exchange
@@ -263,11 +273,16 @@ LAN, the router to that member: neither **--asn** nor registry whois
 names the member, which is the network the path enters there. The prefix
 and member lists come from PeeringDB (five API requests, about 7 MB),
 are cached for a day in *~/.cache/mpmtr/peeringdb-ix.json* and an older
-copy is used when the download fails. PeeringDB limits clients that ask
-often without an account (HTTP 429, for up to an hour): a list it
-refused is asked again after an hour, not on every run, and a warning
-says why it failed, when it is asked again and what is shown meanwhile
-(no IX marks without the prefixes, no member without the member list).
+copy is used when the download fails. Without a cache directory (no HOME
+or XDG_CACHE_HOME: a run from cron or systemd) the lists are downloaded
+on every run, and a warning says so. Under sudo the cache made in the
+home of the user who ran mpmtr is left to that user, so the next run
+without sudo can update it; a cache anywhere else stays root's.
+PeeringDB limits clients that ask often without an account (HTTP 429,
+for up to an hour): a list it refused is asked again after an hour, not
+on every run, and a warning says why it failed, when it is asked again
+and what is shown meanwhile (no IX marks without the prefixes, no member
+without the member list).
 
 **--geoip** <i>FILE</i><b>\[,</b><i>FILE</i><b>...\]</b>  
 Offline lookups in MaxMind DB files: country and city from a GeoIP
@@ -287,15 +302,16 @@ option, and with **--app** when its plugin notes something about the
 answers). May be given several times: the plugins run side by side, the
 first name wins, the notes are joined. In JSON: **hop_info**. **mpmtr**
 itself sends nothing for this; hop addresses come from the network, so
-what may be asked is decided by the plugin's own configuration.
-**mpmtr-hop-snmp** comes with **mpmtr**: **--hop-info "snmp FILE"** asks
-the router for its name and the interface that owns the answering
-address (**"snmp --descr FILE"**: with the interface's description;
-**"snmp --errors FILE"**: with its receive errors, **crc:**N or
-**err:**N), and never sends a packet to an address outside the prefixes
-listed in FILE (lines of **PREFIX community=...** or **PREFIX user=...
-auth=PROTO:PASS priv=PROTO:PASS**; the file must not be readable by
-group or others). See **docs/PLUGINS.md**.
+what may be asked is decided by the plugin's own configuration. The
+plugin runs with the privileges mpmtr has (root under sudo): use only
+programs you trust. **mpmtr-hop-snmp** comes with **mpmtr**:
+**--hop-info "snmp FILE"** asks the router for its name and the
+interface that owns the answering address (**"snmp --descr FILE"**: with
+the interface's description; **"snmp --errors FILE"**: with its receive
+errors, **crc:**N or **err:**N), and never sends a packet to an address
+outside the prefixes listed in FILE (lines of **PREFIX community=...**
+or **PREFIX user=... auth=PROTO:PASS priv=PROTO:PASS**; the file must
+not be readable by group or others). See **docs/PLUGINS.md**.
 
 **--hop-info-interval** *D*  
 Ask the plugins again about an address still shown when their answer is
@@ -315,9 +331,13 @@ Print the version.
 # THE LIVE SCREEN
 
 Without **-r** or **--discover**, **mpmtr** shows a continuously updated
-screen, like **mtr**. The terminal is restored on **q**, Ctrl-C and
-SIGTERM. When standard output is not a terminal, plain-text summaries
-without escape codes are printed every 10 seconds instead.
+screen, like **mtr**. The terminal is restored on **q**, an end of input
+on the terminal, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT. A panic anywhere
+in the screen restores the terminal and stops the measurement too, then
+prints its stack. When the input is redirected, its end only marks the
+screen (**input closed**) and the run goes on until a signal. When
+standard output is not a terminal, plain-text summaries without escape
+codes are printed every 10 seconds instead.
 
 ## Keys
 
@@ -570,8 +590,8 @@ tcpdump -w mpmtr.pcap '(tcp and host 192.0.2.1 and port 443 and
 FLOW_DOWN / FLOW_RECOVERED, FLOW_LOSS / FLOW_LOSS_CLEARED,
 PATHGROUP_DOWN / PATHGROUP_LOSS / PATHGROUP_RECOVERED, ENDPOINT_DOWN /
 ENDPOINT_LOSS / ENDPOINT_RECOVERED, PARTIAL_PATH_FAILURE, ROUTE_CHANGED,
-RTT_DEGRADATION / RTT_RECOVERED, MONITORING_IMPAIRED /
-MONITORING_RECOVERED, LOCALIZATION_RESULT.
+MEASUREMENT_INVALID, RTT_DEGRADATION / RTT_RECOVERED,
+MONITORING_IMPAIRED / MONITORING_RECOVERED, LOCALIZATION_RESULT.
 
 Each event has a stable **key** (entity and incident number); a recovery
 carries the key of the incident it ends. Simultaneous transitions of
@@ -587,7 +607,7 @@ apply.
 
 A measured port whose measurement cannot be trusted (a local NAT
 rewrites it, its local route changed, most packets on it are not answers
-to the probes) is reported as MONITORING_IMPAIRED with **details.scope**
+to the probes) is reported as MEASUREMENT_INVALID with **details.scope**
 "flow" and the reason; its key names the port and has no incident
 number.
 
@@ -612,8 +632,8 @@ confirmed DOWN.
 
 **4**  
 Invalid parameters or a runtime error (for example a missing capability,
-or the packet capture failing during the run: the report is still
-printed, marked INCOMPLETE).
+a failed --events output, or the packet capture failing during the run:
+the report is still printed, marked INCOMPLETE).
 
 Across endpoints the worst wins: error, then DOWN, then UNKNOWN, then
 LOSS, then OK.
@@ -780,7 +800,8 @@ sudo setcap cap_net_raw,cap_net_admin+ep /usr/local/bin/mpmtr
 Without the capability **mpmtr** exits with status 4 and prints this
 command with the path of the binary that was run. A systemd unit with
 **RestrictAddressFamilies** blocks AF_PACKET even when the capability is
-present.
+present. Plugins given with **--app** and **--hop-info** run as child
+processes with the same privileges (root under sudo).
 
 # ENVIRONMENT
 
@@ -791,7 +812,27 @@ When set, every captured packet is printed to standard error.
 When set, every application check is printed to standard error.
 
 **MPMTR_DEBUG_ANYCAST**  
-A file name: the census answers are written there as JSON on exit.
+A file name: the census answers are written there as JSON on exit, with
+mode 0600 and never through a symbolic link (the file names measured
+hosts).
+
+**MPMTR_RING_BLOCK_SIZE**, **MPMTR_RING_BLOCKS**  
+The capture ring's block size in bytes and its number of blocks, for
+tests that force capture drops. The block size must be a positive
+multiple of the page size and of 2048, at most 64 MiB; there may be 1 to
+4096 blocks, and the whole ring is at most 1 GiB. Any other value is an
+error.
+
+**http_proxy**, **https_proxy**, **no_proxy**  
+Proxies for the outbound requests of the hop annotations. The PeeringDB
+lists of **--ix** are fetched over HTTP through them; the whois of
+**--asn** is TCP port 43, not HTTP, so its connection is tunnelled
+through the proxy with **CONNECT**. A host that reaches the Internet
+only through a proxy sets at least one of **http_proxy** and
+**https_proxy**: the tunnel takes its proxy from **https_proxy** first
+(as Go's **net/http** does), then from **http_proxy**. **no_proxy**
+exempts hosts and domains as usual. For whois only a **http://** proxy
+is supported.
 
 # EXAMPLES
 

@@ -44,7 +44,11 @@ MODES
       --json              JSON report (with --report or --discover)
       --discover          only discover routes, print the tree, exit
       --events FILE       write JSONL events (state changes); '-' = stdout
-                          (no screen; not with -r or --discover)
+                          (no screen; not with -r or --discover). The file
+                          is created 0600 and a symlink is refused; it is
+                          appended to, never truncated or rotated (rotate
+                          it yourself); a failed or incomplete events
+                          output is exit 4
       --report-timeout D  deadline for report/discover (default 5m); a
                           partial report with real counts is printed
 
@@ -57,18 +61,21 @@ PROBING                   (D = seconds like 0.2 or 5, or units: 200ms, 1m30s)
                           with --no-discovery: ports measured in total
       --sport-range A-B   source ports, used in order; at most this many are
                           traced (default 20000-20255; if another mpmtr
-                          instance uses them, the next free block is taken)
-      --src-ports LIST    explicit source ports, e.g. 20001,20007,20023
+                          instance uses them, the next free block is taken);
+                          at most 4096 ports
+      --src-ports LIST    explicit source ports, e.g. 20001,20007,20023; at
+                          most 4096, spanning at most 4096
       --max-ttl N         maximum TTL for traces (default 30)
       --no-discovery      E2E only: no route discovery, no hop probing
       --trace-on-failure=false   no extra traces when flows degrade
 
 RATE LIMITS
-      --pps N             global probe rate (default 1000/s)
-      --endpoint-pps N    per endpoint (default 500/s)
+      --pps N             global probe rate (default 1000/s, at most 100000)
+      --endpoint-pps N    per endpoint (default 500/s, at most 100000)
       --responder-pps N   hop probes per router (ICMP responder), shared by
-                          all endpoints (default 100/s)
-      --max-inflight N    probes in flight (default: from --pps and --timeout)
+                          all endpoints (default 100/s, at most 100000)
+      --max-inflight N    probes in flight (default: from --pps and --timeout,
+                          at most 1048576)
       --shared-hops       share hop work between ports: a hop that several
                           measured ports see at the same TTL (same router) is
                           probed from one of them only, and discovery does not
@@ -85,7 +92,8 @@ SERVERS AND APPLICATIONS
                           clock per connection (then it says so)
       --app "NAME [ARGS]" application check of every measured server by a plugin
                           (mpmtr-app-NAME): a real connection from the port's
-                          own source port, the plugin speaks the protocol.
+                          own source port, the plugin speaks the protocol and
+                          runs with mpmtr's privileges (root under sudo).
                           Counted apart from the TCP probes; three failed
                           checks in a row make the server DOWN
                           (docs/PLUGINS.md; example: --app http, which
@@ -101,13 +109,15 @@ ADDRESSING
       --flow-label N      IPv6 flow label (fixed for all probes)
       --fwmark N          fwmark for route lookup and SO_MARK
   -n, --no-dns            no reverse DNS (default)
-      --dns               reverse DNS of hops
+      --dns               reverse DNS of hops: their addresses are sent
+                          to the system resolver
       --no-quote-fallback never match ICMP quotes whose TCP seq differs
 
 HOP ANNOTATIONS           (shown in FLAGS where they change along a route)
       --asn               origin AS of each hop ("AS15169 GOOGLE"): asks
                           whois.cymru.com about the public hop addresses
-                          (never private, shared or documentation ones)
+                          in clear text, TCP 43 (never private, shared or
+                          documentation ones)
       --ix                "IX:name" on hops on an Internet exchange peering
                           LAN (PeeringDB prefix list, downloaded once a day
                           and cached in ~/.cache/mpmtr)
@@ -119,7 +129,8 @@ HOP ANNOTATIONS           (shown in FLAGS where they change along a route)
                           address: a name and a note in the PLUGIN column of
                           the hop's row. May be given several times. mpmtr
                           itself sends nothing; the plugin asks only what its
-                          own configuration allows
+                          own configuration allows and runs with mpmtr's
+                          privileges (root under sudo)
                           (docs/PLUGINS.md; --hop-info "snmp [--descr]
                           [--errors] FILE": the router's name and interface
                           over SNMP; --descr adds the interface's description,
@@ -133,13 +144,28 @@ OTHER
       --version           print the version
 
 INTERACTIVE KEYS
-  q quit · p pause screen (measuring continues) · r reset statistics ·
+  q quit (an end of input on the terminal quits too; a redirected input that
+    ends leaves the screen until Ctrl-C) · p pause screen (measuring continues) ·
+  r reset statistics ·
   d next view (route tree / flow table / one flow / servers with --anycast) ·
   s ← → sort the flow table or the servers ·
   f focus: trace the open flow every interval ·
   ↑↓ j k select · PgUp PgDn scroll · Enter open or fold · Esc back ·
   - + fold / unfold the tree · * one line per route · Tab n next endpoint ·
   Ctrl-L redraw · ? h help
+
+ENVIRONMENT
+  http_proxy, https_proxy, no_proxy
+                          proxies for the hop annotations: --ix over HTTP,
+                          --asn as a whois tunnel (CONNECT); a host that
+                          only reaches the Internet through a proxy sets one
+  MPMTR_DEBUG_PKT, MPMTR_DEBUG_APP
+                          debug output to stderr (see man mpmtr)
+  MPMTR_DEBUG_ANYCAST     a file the census answers are written to on exit,
+                          0600, never through a symlink (see man mpmtr)
+  MPMTR_RING_BLOCK_SIZE, MPMTR_RING_BLOCKS
+                          capture ring geometry, for tests that force
+                          capture drops (see man mpmtr)
 
 See README.md and docs/ for the method, the statistics and the limitations.
 `

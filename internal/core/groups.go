@@ -506,6 +506,15 @@ func (c *Core) regroup(ep *Endpoint) {
 		}
 	}
 	ep.groupMap = newMap
+	// Forget the identifiers of routes the endpoint no longer has: the
+	// registry stays bounded by the routes present. A route that comes back
+	// after being gone is named anew (its short name may have been taken
+	// meanwhile); identifiers stay unique while a route exists.
+	for id, k := range ep.groupIDs {
+		if newMap[k] == nil {
+			delete(ep.groupIDs, id)
+		}
+	}
 	ep.groups = ep.groups[:0]
 	for _, g := range newMap {
 		slices.SortFunc(g.Members, byFlowID)

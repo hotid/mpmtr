@@ -115,8 +115,9 @@ func (c *Core) localize(ep *Endpoint) {
 	// Hop-level analysis on failing flows (MTR rule: loss that does not
 	// persist downstream is likely ICMP rate limiting, not transit loss).
 	start := TTL(0)
+	tl := newTreeLayout(ep)
 	for _, f := range bad {
-		if t, sup := lossStartTTL(f); t > 0 {
+		if t, sup := lossStartTTL(&tl, f); t > 0 {
 			if start == 0 || t < start {
 				start = t
 			}
@@ -151,16 +152,7 @@ func (c *Core) localize(ep *Endpoint) {
 	case len(B) > 0 && len(G) > 0:
 		// A segment is its two ends (segKey): the same pair of routers is
 		// the same segment wherever a route has it.
-		segB := map[segKey]int{}
-		detail := map[segKey]Segment{} // as the first failing route has it
-		for _, g := range B {
-			for _, sg := range segmentInfo(&g.Sig) {
-				segB[sg.key]++
-				if _, ok := detail[sg.key]; !ok {
-					detail[sg.key] = sg
-				}
-			}
-		}
+		segB, detail := segmentsInAll(B)
 		inG := map[segKey]bool{}
 		for _, g := range G {
 			for _, sg := range segmentInfo(&g.Sig) {
@@ -221,6 +213,28 @@ func (c *Core) localize(ep *Endpoint) {
 	c.setLoc(ep, L)
 }
 
+// segmentsInAll counts the groups of B that have each segment, an occurrence
+// per group at most once (a route can pass the same pair of routers twice),
+// and keeps the first occurrence for the report.
+func segmentsInAll(B []*Group) (map[segKey]int, map[segKey]Segment) {
+	count := map[segKey]int{}
+	detail := map[segKey]Segment{}
+	for _, g := range B {
+		seen := map[segKey]bool{}
+		for _, sg := range segmentInfo(&g.Sig) {
+			if seen[sg.key] {
+				continue
+			}
+			seen[sg.key] = true
+			count[sg.key]++
+			if _, ok := detail[sg.key]; !ok {
+				detail[sg.key] = sg
+			}
+		}
+	}
+	return count, detail
+}
+
 func groupName(f *Flow) string {
 	if f.group == nil {
 		return "route " + f.level.String()
@@ -238,24 +252,24 @@ func groupName(f *Flow) string {
 // answer from some TTL on, the destination included: nothing passes beyond
 // that point, so the loss starts there (or the router there does not
 // answer and it starts right after).
-func lossStartTTL(f *Flow) (TTL, string) {
+func lossStartTTL(tl *treeLayout, f *Flow) (TTL, string) {
 	r := f.route
 	L := r.top()
 	if r.distance > 0 {
 		L = min(L, r.distance)
 	}
 	for t := TTL(1); t <= L; t++ {
-		h := r.hopIf(t)
-		if !hopAnswers(h) || !lossElevated(h.Timeouts, h.Replies+h.Timeouts) || possibleRateLimit(r, t) {
+		lost, n := pooledHop(tl.pool(f, t), t)
+		if n-lost == 0 || n < 5 || !lossElevated(lost, n) || rateLimitedLikeTree(tl, f, t, L) {
 			continue
 		}
 		persist, seen := true, 0
 		for u := t + 1; u <= L; u++ {
-			d := r.hopIf(u)
-			if !hopAnswers(d) {
+			dl, dn := pooledHop(tl.pool(f, u), u)
+			if dn-dl == 0 || dn < 5 {
 				continue
 			}
-			if !lossElevated(d.Timeouts, d.Replies+d.Timeouts) {
+			if !lossElevated(dl, dn) {
 				persist = false
 				break
 			}
@@ -268,7 +282,7 @@ func lossStartTTL(f *Flow) (TTL, string) {
 			if seen == 0 {
 				tail = "(no data from later hops)"
 			}
-			return t, fmt.Sprintf("%s: apparent hop loss starts at TTL %d (%d/%d) %s", f.Name(), t, h.Timeouts, h.Replies+h.Timeouts, tail)
+			return t, fmt.Sprintf("%s: apparent hop loss starts at TTL %d (%d/%d) %s", f.Name(), t, lost, n, tail)
 		}
 	}
 	if f.State() != FDown {
@@ -288,6 +302,45 @@ func lossStartTTL(f *Flow) (TTL, string) {
 		}
 	}
 	return 0, ""
+}
+
+// pooledHop sums the unanswered and total probes of the ports at one TTL,
+// the numbers the tree row of that TTL shows.
+func pooledHop(pool []*Flow, t TTL) (lost, n uint64) {
+	for _, p := range pool {
+		h := p.route.hopIf(t)
+		if h == nil {
+			continue
+		}
+		lost += h.Timeouts
+		n += h.Replies + h.Timeouts
+	}
+	return
+}
+
+// rateLimitedLikeTree: would the tree flag the row at TTL t of the route of
+// f as possibly ICMP rate limited? The row is the pool of ports sharing the
+// displayed prefix: the pooled numbers show loss that does not persist
+// downstream (markRateLimited), or one of the ports' own routes does
+// (buildTree, for a row that is not one known router). Localization must
+// not call the start of loss a hop the same report shows as rate limited:
+// with --shared-hops the ports of one route have their probes spread over
+// their routers, and the few of one port say little against the pool.
+func rateLimitedLikeTree(tl *treeLayout, f *Flow, t, L TTL) bool {
+	pool := tl.pool(f, t)
+	lost, n := pooledHop(pool, t)
+	for u := t + 1; u <= L; u++ {
+		dl, dn := pooledHop(tl.pool(f, u), u)
+		if lossDropsAfter(lost, n, dl, dn) {
+			return true
+		}
+	}
+	for _, p := range pool {
+		if possibleRateLimit(p.route, t) {
+			return true
+		}
+	}
+	return false
 }
 
 // hopAnswers: the hop has replied and has enough probes to judge its loss.
@@ -319,7 +372,7 @@ func possibleRateLimit(r *RouteObs, t TTL) bool {
 // not lost. A hop that never answers is silent, not rate limited. Merely
 // "not provably lossy" downstream is not enough: 1 timeout in 5 later
 // cannot clear a hop with 50% loss.
-func lossDropsAfter(lost, n, dLost, dn uint32) bool {
+func lossDropsAfter(lost, n, dLost, dn uint64) bool {
 	if n < 5 || lost == 0 || lost == n || dn < 5 || dLost == dn {
 		return false
 	}

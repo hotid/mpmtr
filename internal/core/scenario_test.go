@@ -1018,7 +1018,7 @@ func TestFocus(t *testing.T) {
 	if len(mon) < 4 {
 		t.Fatalf("%d measured ports", len(mon))
 	}
-	hopSent := func(f *Flow) (n uint32) {
+	hopSent := func(f *Flow) (n uint64) {
 		for i := 0; TTL(i+1) < f.route.distance; i++ {
 			n += f.route.hops[i].Sent
 		}
@@ -1081,5 +1081,136 @@ func TestFocus(t *testing.T) {
 	}
 	if n := s.count(EvRouteChanged); n != 0 {
 		t.Errorf("%d route changes", n)
+	}
+}
+
+// Focus on a long path while the endpoint also has short routes: the
+// shortest route of the endpoint bounds a discovery burst, not the focus
+// trace, whose own confirmed distance is the safe bound. And the phase of
+// the port's E2E slot must not matter: the parallel pass never takes the
+// active slot. Every interval, at any phase, the whole path is probed; a
+// one-TTL-per-interval crawl (one refresh probe held by hopLastSent) is a
+// regression.
+func TestFocusSweepCoversPathEveryInterval(t *testing.T) {
+	cfg := simpleCfg()
+	cfg.Flows, cfg.Discovery = 6, true
+	const long = wire.Port(20000)
+	far := linear(12, 2*time.Millisecond) // distance 13: 12 routers
+	short := linear(2, time.Millisecond)
+	s := newSim(t, cfg, func(f *Flow, _ Mono) *simPath {
+		if f.SPort() == long {
+			return far
+		}
+		return short
+	})
+	ep := s.add(6)
+	s.run(2 * time.Minute)
+	f := flowBySport(ep, long)
+	if f == nil || !f.Role.Monitored() || f.route.distance != 13 {
+		t.Fatalf("the long port: %v, distance %v", f, f.route.distance)
+	}
+	if d := ep.minDist(); d != 3 {
+		t.Fatalf("the endpoint's shortest route is %d, want 3 (the test needs the shorter sibling)", d)
+	}
+	const hops = TTL(12)
+	sent := func(ttl TTL) uint64 { return f.route.hop(ttl).Sent }
+	for _, off := range []time.Duration{0, 137 * time.Millisecond, 413 * time.Millisecond, 769 * time.Millisecond} {
+		s.run(off) // start the focus at another phase relative to its E2E slot
+		if !s.c.SetFocus(0, long) {
+			t.Fatal("focus refused")
+		}
+		s.run(20 * time.Millisecond) // the first pass settles
+		prev := make([]uint64, hops+1)
+		for ttl := TTL(1); ttl <= hops; ttl++ {
+			prev[ttl] = sent(ttl)
+		}
+		for i := 0; i < 5; i++ {
+			s.run(time.Second)
+			for ttl := TTL(1); ttl <= hops; ttl++ {
+				if sent(ttl) == prev[ttl] {
+					t.Fatalf("focus from +%v, interval %d: TTL %d was not probed; the sweep fell back to a crawl", off, i, ttl)
+				}
+				prev[ttl] = sent(ttl)
+			}
+		}
+		s.c.SetFocus(0, 0)
+		s.run(1100 * time.Millisecond)
+	}
+}
+
+// A single port with a short path (three routers, distance 4 — below the
+// five the burst heuristic wants of an estimate) is traced in full every
+// interval too.
+func TestFocusShortPath(t *testing.T) {
+	cfg := simpleCfg()
+	cfg.Flows, cfg.Discovery = 1, true
+	s := newSim(t, cfg, func(*Flow, Mono) *simPath { return linear(3, time.Millisecond) })
+	ep := s.add(1)
+	s.run(2 * time.Minute)
+	f := ep.Flows[0]
+	if !f.Role.Monitored() || f.route.distance != 4 {
+		t.Fatalf("distance %v, role %v", f.route.distance, f.Role)
+	}
+	if !s.c.SetFocus(0, f.SPort()) {
+		t.Fatal("focus refused")
+	}
+	prev := make([]uint64, 4)
+	for ttl := TTL(1); ttl <= 3; ttl++ {
+		prev[ttl] = f.route.hop(ttl).Sent
+	}
+	for i := 0; i < 5; i++ {
+		s.run(time.Second)
+		for ttl := TTL(1); ttl <= 3; ttl++ {
+			if f.route.hop(ttl).Sent == prev[ttl] {
+				t.Fatalf("interval %d: TTL %d was not probed", i, ttl)
+			}
+			prev[ttl] = f.route.hop(ttl).Sent
+		}
+	}
+}
+
+// "last success ... ago" in the flow view is the age of the newest answered
+// E2E probe. The port is probed on a fixed slot every interval, so a screen
+// refreshed on its own one-second ticker sees nearly the same age each time
+// (same phase) — that is correct and not a frozen value. The age must follow
+// the sampling phase and stay within one interval, and every positive answer
+// must move it: a stuck lastPos would keep it equal for calls made at
+// different phases.
+func TestSinceOKFollowsAnswersAndPhase(t *testing.T) {
+	cfg := simpleCfg()
+	cfg.Flows, cfg.Discovery = 1, false
+	s := newSim(t, cfg, func(*Flow, Mono) *simPath { return linear(1, time.Millisecond) })
+	ep := s.add(1)
+	s.run(5 * time.Second)
+	f := ep.Flows[0]
+	age := func() int64 {
+		snap := s.c.Snapshot(SnapOpts{Only: AllEndpoints})
+		return snap.Endpoints[0].Flows[0].SinceOKMs
+	}
+	ok0 := f.C.SynAck + f.C.Rst
+	// Samples one whole interval apart land on the same slot phase: the age
+	// repeats, as the user saw — the value tracks the slot, not the clock.
+	first := age()
+	for i := 0; i < 5; i++ {
+		s.run(time.Second)
+		ms := age()
+		if d := ms - first; d < -300 || d > 300 {
+			t.Fatalf("sample %d s later: %d ms vs %d ms on the same phase", i+1, ms, first)
+		}
+	}
+	ages := map[int64]bool{}
+	for i := 0; i < 12; i++ {
+		s.run(137 * time.Millisecond) // a different phase in every interval
+		ms := age()
+		if ms < 0 || ms > 1000 {
+			t.Fatalf("sample %d: %d ms since the last success with answers every interval", i, ms)
+		}
+		ages[ms/50] = true
+	}
+	if f.C.SynAck+f.C.Rst <= ok0 {
+		t.Fatalf("no positive E2E answer in %v: %d -> %d", 12*137*time.Millisecond, ok0, f.C.SynAck+f.C.Rst)
+	}
+	if len(ages) < 4 {
+		t.Fatalf("the age stayed in %d coarse bands over 12 phases: the value is stuck, not following the answers", len(ages))
 	}
 }

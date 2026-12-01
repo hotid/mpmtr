@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sort"
@@ -32,6 +33,15 @@ const (
 )
 
 var viewNames = []string{"tree", "servers", "flows", "flow"}
+
+// viewName is the name of a view; an index outside the list is shown as
+// "?" rather than a panic.
+func viewName(v int) string {
+	if v < 0 || v >= len(viewNames) {
+		return "?"
+	}
+	return viewNames[v]
+}
 
 // srvCols are the columns of the server list that it can be sorted by, in
 // screen order, named as in its header (STATE stands in the tag after the
@@ -70,9 +80,25 @@ func markCol(head, col string) string {
 	return head
 }
 
-// rowRank orders row states worst first.
+// rowRank orders row states worst first. A state with no rank (a value
+// this build does not know) sorts with UNKNOWN, not as a panic: the state
+// comes from the snapshot, not from the UI.
 func rowRank(s core.RowState) int {
-	return [...]int{core.RowDown: 0, core.RowLoss: 1, core.RowUnknown: 2, core.RowWarmup: 3, core.RowOK: 4, core.RowNotMeasured: 5, core.RowNone: 6}[s]
+	switch s {
+	case core.RowDown:
+		return 0
+	case core.RowLoss:
+		return 1
+	case core.RowWarmup:
+		return 3
+	case core.RowOK:
+		return 4
+	case core.RowNotMeasured:
+		return 5
+	case core.RowNone:
+		return 6
+	}
+	return 2
 }
 
 // serverNum is the number of a server name ("S12" → 12).
@@ -168,22 +194,60 @@ type UI struct {
 	selLine int // body line of the selection (-1: none)
 
 	// Route tree folding (keys survive tree rebuilds: row paths are stable).
-	folded   map[string]bool
-	treeSel  int
-	treePath string
-	treeVis  []string             // visible row paths, last render
-	treeKids []string             // paths of all rows that have children, last render
-	treeAll  []string             // paths of all rows, last render
-	treeUp   []int                // for each of them, the index of the row it hangs under (-1: the top)
-	treeDst  map[string]wire.Port // DST row path -> measured sport of its route
-	backTo   int                  // the flow view was opened from this view (Esc returns); -1: none
-	focusOn  bool                 // the flow shown in the flow view is traced in full every interval
-	focusFor wire.Port            // the port the core was last told to focus on (0: none)
-	srvSel   int                  // selected server
-	srvLine  int                  // its body line, last render
+	folded      map[string]bool
+	treeSel     int
+	treePath    string
+	treeVis     []string             // visible row paths, last render
+	treeKids    []string             // paths of all rows that have children, last render
+	treeAll     []string             // paths of all rows, last render
+	treeUp      []int                // for each of them, the index of the row it hangs under (-1: the top)
+	treeDst     map[string]wire.Port // DST row path -> measured sport of its route
+	backTo      int                  // the flow view was opened from this view (Esc returns); -1: none
+	focusOn     bool                 // the flow shown in the flow view is traced in full every interval
+	focusFor    wire.Port            // the port the core was last told to focus on (0: none)
+	srvSel      int                  // selected server
+	srvLine     int                  // its body line, last render
+	stdinClosed bool                 // redirected input ended: q cannot come any more
 }
 
-// Run runs the interactive UI until q or ctx is done.
+// guardRestore is deferred around the UI's main goroutine and its reader
+// and fetch goroutines: a panic there would otherwise take the process
+// down before the deferred restore runs, leaving the terminal in raw mode
+// on the alternate screen and the measurement running. It puts both back
+// and lets the panic go on. It must be the deferred function itself:
+// recover only works when called directly by one.
+func guardRestore(restore, release func()) {
+	if r := recover(); r != nil {
+		if restore != nil {
+			restore()
+		}
+		if release != nil {
+			release()
+		}
+		panic(r)
+	}
+}
+
+// readInput delivers what the terminal gives to ch and closes it at the end
+// of the input (or on a read error): Run decides what that means — an
+// interactive terminal is gone, while redirected input that ends leaves the
+// screen live until a signal.
+func readInput(r io.Reader, ch chan<- []byte) {
+	buf := make([]byte, 256)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			ch <- append([]byte(nil), buf[:n]...)
+		}
+		if err != nil {
+			close(ch)
+			return
+		}
+	}
+}
+
+// Run runs the interactive UI until q, an end of input on the terminal, or
+// ctx is done.
 //
 // Fresh data is asked of the measuring loop once a second and when a key
 // needs what the last snapshot does not hold; the request runs on its own
@@ -206,19 +270,17 @@ func Run(ctx context.Context, rt *app.Runtime, out *os.File, version string) err
 			term.Restore(in, old)
 		}
 	}
+	// A panic must not leave the shell in raw mode on the alternate screen
+	// with the measurement still running: guardRestore puts both back
+	// before the stack is printed (the plain restore below has run by then).
+	defer guardRestore(restore, rt.Close)
 	defer restore()
 	fmt.Fprint(out, "\x1b[?1049h\x1b[?25l\x1b[2J")
+	interactive := old != nil
 	input := make(chan []byte, 64)
 	go func() {
-		buf := make([]byte, 256)
-		for {
-			n, err := os.Stdin.Read(buf)
-			if err != nil {
-				close(input)
-				return
-			}
-			input <- append([]byte(nil), buf[:n]...)
-		}
+		defer guardRestore(restore, rt.Close)
+		readInput(os.Stdin, input)
 	}()
 	snaps := make(chan *core.Snapshot, 1)
 	loading := false
@@ -229,11 +291,15 @@ func Run(ctx context.Context, rt *app.Runtime, out *os.File, version string) err
 		loading = true
 		ep, view := u.ep, u.view
 		go func() {
+			defer guardRestore(restore, rt.Close)
 			var snap *core.Snapshot
-			rt.Do(func(c *core.Core) {
+			err := rt.Do(func(c *core.Core) {
 				// The tree is always built: route letters follow it in every view.
 				snap = c.Snapshot(core.SnapOpts{Hops: view == viewFlow, Tree: true, Only: ep})
 			})
+			if err != nil {
+				return // the measurement has stopped: the screen is closing
+			}
 			snaps <- snap
 		}()
 	}
@@ -293,8 +359,15 @@ func Run(ctx context.Context, rt *app.Runtime, out *os.File, version string) err
 			}
 		case b, ok := <-input:
 			if !ok {
-				<-ctx.Done()
-				return nil
+				if interactive {
+					return nil // the terminal is gone: quit like q
+				}
+				// Redirected input ended: no key will ever come, but the
+				// screen stays useful until a signal. Say why q is dead.
+				u.stdinClosed = true
+				input = nil
+				draw()
+				continue
 			}
 			// everything typed so far, then one redraw
 			for more := true; more; {
@@ -439,7 +512,7 @@ func (u *UI) syncFocus() {
 	}
 	u.focusFor = want
 	ep := u.ep
-	u.rt.Do(func(c *core.Core) { c.SetFocus(ep, want) })
+	_ = u.rt.Do(func(c *core.Core) { c.SetFocus(ep, want) }) // gone with the measurement: the screen ends too
 }
 
 func (u *UI) key(k []byte) (quit bool) {
@@ -466,7 +539,7 @@ func (u *UI) key(k []byte) (quit bool) {
 		u.paused = !u.paused
 		u.flash(map[bool]string{true: "screen paused (measurements continue)", false: "resumed"}[u.paused])
 	case s == "r":
-		u.rt.Do(func(c *core.Core) { c.ResetStats() })
+		_ = u.rt.Do(func(c *core.Core) { c.ResetStats() })
 		u.flash("statistics reset: new measurement epoch, warmup restarted")
 	case s == "d":
 		u.view = (u.view + 1) % numViews
@@ -489,7 +562,7 @@ func (u *UI) key(k []byte) (quit bool) {
 				u.srvSel = i
 			}
 		}
-		u.flash("servers sorted by " + srvCols[u.srvSort].name)
+		u.flash("servers sorted by " + srvCols[u.srvSort%len(srvCols)].name)
 	case s == "s" || (u.view == viewFlows && (s == "\x1b[C" || s == "\x1b[D")):
 		step := 1
 		if s == "\x1b[D" {
@@ -509,7 +582,7 @@ func (u *UI) key(k []byte) (quit bool) {
 				}
 			}
 		}
-		u.flash("sorted by " + sortCols[u.sortBy].name)
+		u.flash("sorted by " + sortCols[u.sortBy%len(sortCols)].name)
 	case s == "\t" || s == "n":
 		if u.last != nil && len(u.last.Endpoints) > 0 {
 			u.ep = (u.ep + 1) % core.EndpointID(len(u.last.Endpoints))
@@ -720,8 +793,11 @@ func (u *UI) render(s *core.Snapshot) {
 	if s.Impaired {
 		status += "  \x1b[1;35mMONITORING_IMPAIRED: " + strings.Join(s.ImpairedReasons, ",") + "\x1b[0m"
 	}
+	if u.stdinClosed {
+		status += "  \x1b[7m input closed: Ctrl-C quits \x1b[0m"
+	}
 	add(&top, "\x1b[1mmpmtr\x1b[0m %s %s  view: %s%s   %s",
-		u.version, s.Time.Format("15:04:05"), viewNames[u.view], status, keyHints("[q]uit [p]ause [r]eset [d]view [s]ort ↑↓ Enter fold [-]/[+] all [*] routes Tab [?]help"))
+		u.version, s.Time.Format("15:04:05"), viewName(int(u.view)), status, keyHints("[q]uit [p]ause [r]eset [d]view [s]ort ↑↓ Enter fold [-]/[+] all [*] routes Tab [?]help"))
 	for _, wn := range u.rt.Warnings() {
 		add(&top, "\x1b[33m! %s\x1b[0m", wn)
 	}
@@ -874,6 +950,7 @@ func (u *UI) render(s *core.Snapshot) {
 		}
 	case viewFlow:
 		if len(flows) > 0 {
+			u.sel = min(max(u.sel, 0), len(flows)-1) // the snapshot may hold fewer flows
 			f := flows[u.sel]
 			reason := ""
 			if f.Reason != core.ReasonNone {
@@ -881,7 +958,7 @@ func (u *UI) render(s *core.Snapshot) {
 			}
 			back := "[↑↓ other flow, Esc back]"
 			if u.backTo >= 0 {
-				back = "[Esc back to the " + viewNames[u.backTo] + "]"
+				back = "[Esc back to the " + viewName(u.backTo) + "]"
 			}
 			if f.Focus {
 				back = "\x1b[7m FOCUS \x1b[0m [f off] " + back
@@ -1025,7 +1102,8 @@ func (u *UI) flush(top, body, bottom []string, w, h int) {
 // section title; the rest is indented under it.
 var helpText = []string{
 	"KEYS",
-	"  q              quit (the terminal is restored)",
+	"  q              quit (the terminal is restored); an end of input on the terminal quits the same way",
+	"                 (with the input redirected, its end leaves the screen until Ctrl-C)",
 	"  ?  h           this help; Esc closes it; ↑ ↓ PgUp PgDn scroll it",
 	"  d              next view: route tree → servers (--anycast) → flow table → one flow",
 	"  p              pause the screen; measuring goes on",

@@ -320,10 +320,8 @@ func (c *Core) evalFlow(f *Flow, bn int64) {
 	// Onset window: after a LOSS clear, old (already reported) failures are
 	// not re-used as fresh evidence.
 	wOn := f.win.sumFrom(bn, WindowLong, sm.lossFloor)
-	fresh := sm.lastValid != 0 && c.now-sm.lastValid <= c.staleAfter()
-	if c.cfg.ReportCountReached(f) && sm.lastValid != 0 {
-		fresh = true // report mode: the flow finished its probes, data is complete
-	}
+	// Report mode: the flow finished its probes, data is complete.
+	fresh := sm.lastValid != 0 && (c.now-sm.lastValid <= c.staleAfter() || c.cfg.ReportCountReached(f))
 	sm.stale = !fresh && c.now-sm.monitoredSince > c.staleAfter()
 	// Remote TCP state left over from earlier probes (our RST missing or
 	// lost on the way) shows up as challenge ACKs / missing RSTs: the flow's

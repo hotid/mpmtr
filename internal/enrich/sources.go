@@ -4,9 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net"
+	"io/fs"
 	"net/http"
 	"net/netip"
 	"os"
@@ -15,7 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // asnWorker sends the queued addresses to the Team Cymru whois in bulk:
@@ -48,13 +52,22 @@ func (e *Enricher) asnWorker() {
 		e.busy--
 		for _, a := range batch {
 			if r, ok := got[a]; ok {
+				delete(tries, a)
+				if !e.seen[a] {
+					continue // forgotten while in flight: the map must not grow back
+				}
 				in := e.info[a]
 				in.ASN, in.ASName, in.Prefix = r.ASN, r.ASName, r.Prefix
 				e.info[a] = in
-				delete(tries, a)
 			} else if err != nil {
+				if !e.seen[a] { // forgotten while in flight
+					delete(tries, a)
+					continue
+				}
 				if tries[a]++; tries[a] < 3 {
 					e.asnQ = append(e.asnQ, a) // retried on a later tick
+				} else {
+					delete(tries, a) // given up: not retried again
 				}
 			}
 		}
@@ -71,8 +84,7 @@ func (e *Enricher) asnWorker() {
 func whoisBulk(server string, addrs []netip.Addr) (map[netip.Addr]Info, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	var d net.Dialer
-	c, err := d.DialContext(ctx, "tcp", server)
+	c, err := dialWhois(ctx, server)
 	if err != nil {
 		return nil, err
 	}
@@ -216,10 +228,14 @@ func (e *Enricher) readIXCache() ixCache {
 	empty := ixCache{Version: ixCacheVersion, Source: e.opt.PDB}
 	p := e.ixCachePath()
 	if p == "" {
+		e.warnOnce("ix-cache", "ix: no cache directory (HOME/XDG_CACHE_HOME unset): PeeringDB is downloaded on every run")
 		return empty
 	}
-	b, err := os.ReadFile(p)
+	b, err := readCacheFile(p)
 	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			e.warnOnce("ix-cache", "ix: cache "+p+": "+err.Error())
+		}
 		return empty
 	}
 	var c ixCache
@@ -236,18 +252,200 @@ func (e *Enricher) readIXCache() ixCache {
 	return c
 }
 
+// ixCacheMax is the largest cache file read: the real one is a few MB, and
+// a larger file is not a cache mpmtr wrote.
+const ixCacheMax = 64 << 20
+
+// readCacheFile reads the PeeringDB cache. A path that is not a small
+// regular file is removed and refused: a FIFO there would block the
+// download goroutine forever, and a symlink could lead anywhere (the cache
+// is often read by a root-run mpmtr). The file is opened non-blocking and
+// without following a symlink, and the opened descriptor is checked again,
+// since the path may be replaced between the check and the open.
+func readCacheFile(p string) ([]byte, error) {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		os.Remove(p)
+		return nil, fmt.Errorf("%s: not a regular file: removed", fi.Mode().Type())
+	}
+	if fi.Size() > ixCacheMax {
+		os.Remove(p)
+		return nil, fmt.Errorf("%d bytes: more than %d: removed", fi.Size(), ixCacheMax)
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		os.Remove(p)
+		return nil, fmt.Errorf("%s: replaced by a non-regular file: removed", st.Mode().Type())
+	}
+	if st.Size() > ixCacheMax {
+		os.Remove(p)
+		return nil, fmt.Errorf("%d bytes: more than %d: removed", st.Size(), ixCacheMax)
+	}
+	return io.ReadAll(io.LimitReader(f, ixCacheMax))
+}
+
 func (e *Enricher) writeIXCache(c ixCache) {
 	path := e.ixCachePath()
 	if path == "" {
 		return
 	}
+	// Without a word the cache silently stops being updated (a directory
+	// root owns after sudo, a home directory gone): the user would see
+	// PeeringDB asked again on every run and never know why.
+	fail := func(what string, err error) {
+		e.warnOnce("ix-cache", "ix: cache "+what+": "+err.Error())
+	}
 	b, _ := json.Marshal(c)
-	if os.MkdirAll(filepath.Dir(path), 0o755) == nil {
-		tmp := path + ".tmp"
-		if os.WriteFile(tmp, b, 0o644) == nil {
-			os.Rename(tmp, path)
+	dir := filepath.Dir(path)
+	uid, gid, chown := cacheOwnerOf(dir)
+	var err error
+	if chown {
+		err = mkdirAllOwned(dir, uid, gid)
+	} else {
+		err = os.MkdirAll(dir, 0o755)
+	}
+	if err != nil {
+		fail(dir, err)
+		return
+	}
+	tmp := path + ".tmp"
+	// O_NOFOLLOW: mpmtr often runs as root, and the cache directory is the
+	// user's: a symlink planted in place of the temporary file must not
+	// redirect the write.
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|unix.O_NOFOLLOW, 0o644)
+	if err != nil {
+		fail(tmp, err)
+		return
+	}
+	if chown {
+		if err := f.Chown(uid, gid); err != nil {
+			e.warnOnce("ix-cache-owner", "ix: cache "+tmp+": "+err.Error())
 		}
 	}
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		fail(tmp, err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		fail(tmp, err)
+	}
+}
+
+// cacheOwner returns the uid and gid the cache directory and file are to be
+// given: under sudo mpmtr runs as root, but a cache in the home of the user
+// who invoked it must stay that user's, or the next run without sudo cannot
+// update it. The hand-over happens only when the nearest existing ancestor
+// is owned by SUDO_UID: a cache somewhere else (for example /root/.cache
+// after sudo without -E) stays root's.
+func cacheOwner(euid, sudoUID, sudoGID, ancestorUID int) (uid, gid int, ok bool) {
+	if euid != 0 || sudoUID <= 0 || sudoGID <= 0 || ancestorUID != sudoUID {
+		return 0, 0, false
+	}
+	return sudoUID, sudoGID, true
+}
+
+// cacheOwnerOf is cacheOwner against the environment and the file system.
+func cacheOwnerOf(dir string) (uid, gid int, ok bool) {
+	su, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SUDO_UID")))
+	if err != nil {
+		return 0, 0, false
+	}
+	sg, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SUDO_GID")))
+	if err != nil {
+		return 0, 0, false
+	}
+	for p := dir; ; {
+		fi, err := os.Lstat(p)
+		if err == nil {
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok {
+				return 0, 0, false
+			}
+			return cacheOwner(os.Geteuid(), su, sg, int(st.Uid))
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return 0, 0, false
+		}
+		p = parent
+	}
+}
+
+// mkdirAllOwned is os.MkdirAll plus handing every directory it created to
+// the given owner.
+func mkdirAllOwned(dir string, uid, gid int) error {
+	var created []string
+	for p := dir; ; {
+		if _, err := os.Lstat(p); err == nil {
+			break
+		}
+		created = append(created, p)
+		parent := filepath.Dir(p)
+		if parent == p {
+			break
+		}
+		p = parent
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, p := range created {
+		if err := os.Lchown(p, uid, gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ixRefused remembers failed PeeringDB downloads for the life of the
+// process. The cache file records them too, but the cache directory may be
+// unusable (no HOME or XDG_CACHE_HOME in cron or systemd, or a directory
+// root owns after sudo), and a second load in the same process must not ask
+// a throttling PeeringDB again before ixRetry is over.
+var ixRefused struct {
+	sync.Mutex
+	at map[string]time.Time
+}
+
+func ixRefusedAt(key string) time.Time {
+	ixRefused.Lock()
+	defer ixRefused.Unlock()
+	return ixRefused.at[key]
+}
+
+func setIXRefused(key string, at time.Time) {
+	ixRefused.Lock()
+	defer ixRefused.Unlock()
+	if ixRefused.at == nil {
+		ixRefused.at = map[string]time.Time{}
+	}
+	ixRefused.at[key] = at
+}
+
+// orRefused is the reason of a refusal: the one the cache remembered, or a
+// plain word when the refusal is known only from the memory of this process
+// (no usable cache directory).
+func orRefused(err string) string {
+	if err == "" {
+		return "refused"
+	}
+	return err
 }
 
 // loadIX uses the cached lists younger than ixFresh and downloads the
@@ -258,16 +456,19 @@ func (e *Enricher) writeIXCache(c ixCache) {
 func (e *Enricher) loadIX() {
 	c := e.readIXCache()
 	now := time.Now()
-	cl := &http.Client{Timeout: 30 * time.Second}
+	cl := newHTTPClient(30 * time.Second)
 	changed := false
-	due := func(fetched, tried time.Time) (ask, refused bool) {
+	due := func(fetched, tried time.Time, key string) (ask, refused bool, at time.Time) {
+		if t := ixRefusedAt(key); t.After(tried) {
+			tried = t
+		}
 		if now.Sub(fetched) < ixFresh {
-			return false, false
+			return false, false, tried
 		}
 		if now.Sub(tried) < ixRetry {
-			return false, true
+			return false, true, tried
 		}
-		return true, false
+		return true, false, tried
 	}
 	// What is used instead, and when PeeringDB is asked again.
 	instead := func(fetched, tried time.Time, without string) string {
@@ -278,33 +479,36 @@ func (e *Enricher) loadIX() {
 		return s + "; using data from " + fetched.Format("2006-01-02")
 	}
 	const noIX, noMember = "IX hops are not marked", "IX hops are shown without the member network"
+	ixKey, memberKey := e.opt.PDB+"|ix", e.opt.PDB+"|members"
 
-	switch ask, refused := due(c.Fetched, c.Tried); {
+	switch ask, refused, tried := due(c.Fetched, c.Tried, ixKey); {
 	case ask:
 		changed = true
 		if p, err := fetchIX(cl, e.opt.PDB); err == nil {
 			c.Prefixes, c.Fetched, c.Tried, c.Err = p, now, time.Time{}, ""
 		} else {
 			c.Tried, c.Err = now, err.Error()
-			e.warnOnce("ix", "ix: PeeringDB download failed ("+c.Err+")"+instead(c.Fetched, c.Tried, noIX))
+			setIXRefused(ixKey, now)
+			e.warnOnce("ix", "ix: PeeringDB download failed ("+c.Err+")"+instead(c.Fetched, tried, noIX))
 		}
 	case refused:
-		e.warnOnce("ix", "ix: PeeringDB download failed at "+c.Tried.Format("15:04")+" ("+c.Err+")"+instead(c.Fetched, c.Tried, noIX))
+		e.warnOnce("ix", "ix: PeeringDB download failed at "+tried.Format("15:04")+" ("+orRefused(c.Err)+")"+instead(c.Fetched, tried, noIX))
 	}
 	if len(c.Prefixes) > 0 {
-		switch ask, refused := due(c.MembersFetched, c.MembersTried); {
+		switch ask, refused, tried := due(c.MembersFetched, c.MembersTried, memberKey); {
 		case ask:
 			changed = true
 			if m, err := fetchIXMembers(cl, e.opt.PDB); err == nil {
 				c.Members, c.MembersFetched, c.MembersTried, c.MembersErr = m, now, time.Time{}, ""
 			} else {
 				c.MembersTried, c.MembersErr = now, err.Error()
+				setIXRefused(memberKey, now)
 				e.warnOnce("ix-members", "ix: PeeringDB member list failed ("+c.MembersErr+")"+
-					instead(c.MembersFetched, c.MembersTried, noMember))
+					instead(c.MembersFetched, tried, noMember))
 			}
 		case refused:
-			e.warnOnce("ix-members", "ix: PeeringDB member list failed at "+c.MembersTried.Format("15:04")+" ("+c.MembersErr+")"+
-				instead(c.MembersFetched, c.MembersTried, noMember))
+			e.warnOnce("ix-members", "ix: PeeringDB member list failed at "+tried.Format("15:04")+" ("+orRefused(c.MembersErr)+")"+
+				instead(c.MembersFetched, tried, noMember))
 		}
 	}
 	e.ix.set(c.Prefixes, c.Members)
@@ -333,7 +537,12 @@ func pdbGet(cl *http.Client, base, path string, v any) error {
 		}
 		why := ""
 		if json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&m) == nil && m.Message != "" {
-			why = ": " + firstSentences(m.Message, 2)
+			// The text goes to a terminal: keep terminal escapes out of it.
+			msg := printable(firstSentences(m.Message, 2))
+			if r := []rune(msg); len(r) > 200 {
+				msg = string(r[:199]) + "…"
+			}
+			why = ": " + msg
 		}
 		name, _, _ := strings.Cut(path, "?")
 		return fmt.Errorf("%s: HTTP %d%s", name, r.StatusCode, why)

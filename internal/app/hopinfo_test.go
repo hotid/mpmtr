@@ -4,12 +4,14 @@ import (
 	"golang.org/x/sys/unix"
 
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -31,6 +33,16 @@ func TestMain(m *testing.M) {
 				os.Exit(0)
 			}
 		}
+	case "lingers":
+		// Says hello, then ignores stdin's EOF and every message: only a
+		// kill stops it.
+		enc := json.NewEncoder(os.Stdout)
+		enc.Encode(hopMsg{Type: "hello", Name: "linger", Version: "1"})
+		select {}
+	case "noisystderr":
+		// A megabyte on stderr with no newline before saying hello.
+		os.Stderr.Write(bytes.Repeat([]byte("x"), 1<<20))
+		fallthrough
 	default:
 		enc := json.NewEncoder(os.Stdout)
 		enc.Encode(hopMsg{Type: "hello", Name: role, Version: "1"})
@@ -64,6 +76,12 @@ func TestMain(m *testing.M) {
 				if seen[q.Addr]++; seen[q.Addr] == 1 {
 					a.Name, a.Note = "first", "once"
 				}
+			case "toolong": // a line over the 64 KiB protocol limit
+				os.Stdout.Write(bytes.Repeat([]byte("x"), 100<<10))
+				select {}
+			case "escstderr": // control sequences on stderr, then dies
+				os.Stderr.WriteString("\x1b]0;x\x07\x1b[2Jboom\n")
+				os.Exit(3)
 			}
 			enc.Encode(a)
 		}
@@ -250,5 +268,234 @@ func TestHopInfoColumns(t *testing.T) {
 	}
 	if got := h.All()[netip.MustParseAddr("192.0.2.2")]["cols"].Note; got != "Vlan754 err:12 +3" {
 		t.Errorf("JSON note %q", got)
+	}
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+			return true
+		}
+	}
+	return false
+}
+
+func idleWithin(h *HopInfo, d time.Duration) bool {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if h.idle() {
+			return true
+		}
+	}
+	return h.idle()
+}
+
+// A plugin that ignores stdin's EOF is killed: Close waits for the process
+// (so none keeps running with mpmtr's rights) and does not take a second
+// per plugin.
+func TestHopInfoCloseKillsStubbornPlugin(t *testing.T) {
+	h, _ := hopPlugins(t, "lingers")
+	h.Name(netip.MustParseAddr("192.0.2.1")) // the plugin is alive and in use
+	p := h.plugins[0]
+	start := time.Now()
+	h.Close()
+	if el := time.Since(start); el > 3*time.Second {
+		t.Fatalf("Close took %v", el)
+	}
+	if p.cmd.ProcessState == nil {
+		t.Fatal("the plugin process was not waited for")
+	}
+	if err := p.cmd.Process.Signal(syscall.Signal(0)); err == nil {
+		t.Fatal("the plugin process is still running")
+	}
+}
+
+// A stdout line over the protocol limit kills the plugin at once: it is
+// marked dead, a warning says why, and pending requests are released, not
+// left to their 30 s timeout.
+func TestHopInfoLineTooLong(t *testing.T) {
+	h, warns := hopPlugins(t, "toolong")
+	h.Note(netip.MustParseAddr("192.0.2.99"))
+	var w []string
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if w = warns(); len(w) > 0 {
+			break
+		}
+	}
+	if len(w) == 0 || !strings.Contains(w[0], "longer than 64 KiB") || !strings.Contains(w[0], "toolong") {
+		t.Fatalf("warnings: %v", w)
+	}
+	if !idleWithin(h, 2*time.Second) {
+		t.Fatal("a request still waits for a dead plugin")
+	}
+	start := time.Now()
+	if got := h.Note(netip.MustParseAddr("192.0.2.100")); got != "" {
+		t.Fatalf("note %q from a dead plugin", got)
+	}
+	if el := time.Since(start); el > 200*time.Millisecond {
+		t.Fatalf("asking a dead plugin took %v", el)
+	}
+}
+
+// A plugin's stderr goes into warnings: terminal escapes must not reach
+// the terminal.
+func TestHopInfoStderrCleaned(t *testing.T) {
+	h, warns := hopPlugins(t, "escstderr")
+	h.Note(netip.MustParseAddr("192.0.2.5"))
+	var w []string
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if w = warns(); len(w) > 0 {
+			break
+		}
+	}
+	if len(w) == 0 || !strings.Contains(w[0], "boom") {
+		t.Fatalf("warnings: %v", w)
+	}
+	if hasControl(w[0]) {
+		t.Fatalf("control characters in %q", w[0])
+	}
+}
+
+// Lots of stderr without a newline does not block the plugin: the reader
+// keeps draining the pipe after the scanner gives up.
+func TestHopInfoStderrDoesNotBlock(t *testing.T) {
+	h, _ := hopPlugins(t, "noisystderr", "sites")
+	h.Note(netip.MustParseAddr("192.0.2.7"))
+	settle(t, h)
+	if got := h.Note(netip.MustParseAddr("192.0.2.7")); got != "site 7" {
+		t.Fatalf("note %q", got)
+	}
+}
+
+// A request's answer timeout starts when the plugin actually has it: one
+// still waiting in the queue is not timed out, and once the plugin has it
+// and stays silent, the address is asked again after a pause (up to
+// hopAnswerTries attempts), so a slow plugin is not dismissed for the run.
+func TestHopInfoTimeoutRetry(t *testing.T) {
+	h := &HopInfo{got: map[netip.Addr]*hopEntry{}, warn: func(string) {}, timeout: 20 * time.Millisecond, retry: 30 * time.Millisecond}
+	p := &hopPlugin{out: make(chan hopMsg, 8), wait: map[uint64]netip.Addr{}, late: map[uint64]netip.Addr{}}
+	h.plugins = []*hopPlugin{p}
+	addr := netip.MustParseAddr("192.0.2.1")
+	waitUntil := func(what string, cond func() bool) {
+		t.Helper()
+		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if cond() {
+				return
+			}
+		}
+		t.Fatalf("not reached: %s", what)
+	}
+	idle := func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.pending == 0 && !h.got[addr].busy[0]
+	}
+	next := func() (hopMsg, bool) {
+		select {
+		case m := <-p.out:
+			return m, true
+		default:
+			return hopMsg{}, false
+		}
+	}
+	waitRetry := func() {
+		h.mu.Lock()
+		at := h.got[addr].retryAt[0]
+		h.mu.Unlock()
+		if d := time.Until(at); d > 0 {
+			time.Sleep(d + time.Millisecond)
+		}
+	}
+
+	h.ask(addr)
+	q, ok := next()
+	if !ok {
+		t.Fatal("no request was queued")
+	}
+	time.Sleep(2 * h.timeout) // waits in the queue: no timer is running
+	if idle() {
+		t.Fatal("a request queued, not written, was timed out")
+	}
+	h.armed(0, p, q.ID)
+	waitUntil("the timeout", idle)
+	h.mu.Lock()
+	tries := h.got[addr].tries[0]
+	h.mu.Unlock()
+	if tries != 1 {
+		t.Fatalf("tries %d after one timeout", tries)
+	}
+	h.ask(addr)
+	if m, ok := next(); ok {
+		t.Fatalf("asked before the pause was over: %+v", m)
+	}
+
+	// The remaining attempts: each times out, and after hopAnswerTries
+	// the address is left alone even once the pause is over.
+	for i := 2; i <= hopAnswerTries; i++ {
+		waitRetry()
+		h.ask(addr)
+		q, ok = next()
+		if !ok {
+			t.Fatalf("attempt %d was not made", i)
+		}
+		h.armed(0, p, q.ID)
+		waitUntil("the timeout of an attempt", idle)
+	}
+	waitRetry()
+	h.ask(addr)
+	if m, ok := next(); ok {
+		t.Fatalf("asked after %d timeouts: %+v", hopAnswerTries, m)
+	}
+
+	// A late answer to the first request is taken, not lost.
+	h.answer(0, p, hopMsg{Type: "info", ID: q.ID, Name: "late"})
+	h.mu.Lock()
+	name, tries := h.got[addr].notes[0].Name, h.got[addr].tries[0]
+	h.mu.Unlock()
+	if name != "late" {
+		t.Fatalf("late answer: name %q", name)
+	}
+	if tries != 0 {
+		t.Fatalf("tries %d after a late answer", tries)
+	}
+}
+
+// Name reads what the plugins said while an answer may be replacing it: it
+// takes a copy under the lock instead of walking the live slice (run with
+// -race).
+func TestHopInfoNameCopiesNotes(t *testing.T) {
+	h := &HopInfo{got: map[netip.Addr]*hopEntry{}, timeout: time.Hour}
+	p := &hopPlugin{out: make(chan hopMsg, 1), wait: map[uint64]netip.Addr{}, late: map[uint64]netip.Addr{}}
+	h.plugins = []*hopPlugin{p}
+	addr := netip.MustParseAddr("192.0.2.1")
+	h.got[addr] = &hopEntry{notes: make([]HopNote, 1), asked: []time.Time{time.Now()},
+		tries: make([]int, 1), retryAt: make([]time.Time, 1), busy: make([]bool, 1)}
+
+	const n = 5000
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < n; i++ {
+			id := uint64(i + 1)
+			h.mu.Lock()
+			h.got[addr].busy[0] = true
+			p.wait[id] = addr
+			h.pending++
+			h.mu.Unlock()
+			h.answer(0, p, hopMsg{Type: "info", ID: id, Name: fmt.Sprint("hop", i)})
+		}
+	}()
+	for i := 0; i < n; i++ {
+		_ = h.Name(addr)
+	}
+	wg.Wait()
+	h.mu.Lock()
+	name, pending := h.got[addr].notes[0].Name, h.pending
+	h.mu.Unlock()
+	if name != "hop4999" {
+		t.Fatalf("name %q", name)
+	}
+	if pending != 0 {
+		t.Fatalf("pending %d", pending)
 	}
 }

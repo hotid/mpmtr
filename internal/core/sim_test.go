@@ -298,3 +298,73 @@ func (s *simNet) AppCheck(f *Flow, id uint64, timeout time.Duration) {
 	}
 	s.appQ = append(s.appQ, simApp{at: s.now + Mono(d), id: id, r: r})
 }
+
+// TestSchedulerNoIdleWakeups emulates Runtime.Loop's wake handling: an
+// Advance that says "now" costs one busy iteration (spin), a later wake is
+// slept until. While hop work is held back only by the global token budget,
+// the scheduler must not wake itself "now" in the band between one token and
+// the hop threshold: that was a 13-79 % busy loop.
+func TestSchedulerNoIdleWakeups(t *testing.T) {
+	cfg := Config{PPS: 100, EndpointPPS: 500, Interval: time.Second, Timeout: time.Second,
+		Flows: 8, MaxTTL: 30, Discovery: true, QuoteFallback: true}
+	p := linear(8, 20*time.Millisecond)
+	s := newSim(t, cfg, func(*Flow, Mono) *simPath { return p })
+	var ports []wire.Port
+	for k := 0; k < 32; k++ {
+		ports = append(ports, wire.Port(20000+k))
+	}
+	for i := 0; i < 4; i++ {
+		addr := netip.AddrFrom4([4]byte{198, 51, 100, byte(20 + i)})
+		if _, err := s.c.AddEndpoint("sim", addr, 443, ports); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const spin = time.Millisecond // one busy Loop iteration
+	s.run(3 * time.Second)        // let discovery settle
+	end := s.now + Mono(5*time.Second)
+	idle, turns := 0, 0
+	prevSent := s.sent
+	for s.now < end {
+		next := s.c.Advance()
+		turns++
+		if next <= s.now && s.sent == prevSent {
+			idle++
+		}
+		prevSent = s.sent
+		if len(s.q) > 0 && s.q[0].at < next {
+			next = s.q[0].at
+		}
+		if step := s.now + Mono(spin); next > step || next <= s.now {
+			next = step
+		}
+		if next > end {
+			next = end
+		}
+		s.now = next
+		for len(s.q) > 0 && s.q[0].at <= s.now {
+			d := heap.Pop(&s.q).(delivery)
+			pkt := d.pkt
+			s.c.OnPacket(&pkt)
+		}
+		for i := 0; i < len(s.appQ); {
+			if s.appQ[i].at <= s.now {
+				a := s.appQ[i]
+				s.appQ = append(s.appQ[:i], s.appQ[i+1:]...)
+				s.c.OnAppResult(a.id, a.r)
+				continue
+			}
+			i++
+		}
+		var drops uint64
+		if s.dropsFn != nil {
+			drops = s.dropsFn(s.now)
+		}
+		s.c.OnWatermark(Wall(s.rtBase+int64(s.now)), drops, 0)
+	}
+	if turns == 0 {
+		t.Fatal("no scheduler turns")
+	}
+	if frac := float64(idle) / float64(turns); frac > 0.01 {
+		t.Fatalf("%d of %d scheduler turns (%.0f%%) woke at once without sending a probe", idle, turns, 100*frac)
+	}
+}

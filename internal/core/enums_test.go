@@ -118,7 +118,7 @@ func TestEnumJSON(t *testing.T) {
 func TestEventJSON(t *testing.T) {
 	for _, e := range []Event{
 		{Type: EvMonitoringImpaired, Key: "monitor#1", Details: &MonitorDetails{Reasons: []string{"capture_drops"}}},
-		{Type: EvMonitoringImpaired, Key: "x/F1:20000/invalid", Details: &MonitorDetails{Reason: InvalidLocalNAT, Scope: "flow"},
+		{Type: EvMeasurementInvalid, Key: "x/F1:20000/invalid", Details: &MonitorDetails{Reason: InvalidLocalNAT, Scope: "flow"},
 			Flows: []FlowRef{{Flow: "F1", SPort: 20000, Transition: EvMeasurementInvalid}}},
 		{Type: EvMonitoringRecovered, Key: "monitor#1"},
 		{Type: EvLocalization, State: "SUSPECTED_SEGMENT", PrevState: "NONE",
@@ -145,16 +145,60 @@ func TestEventJSON(t *testing.T) {
 			t.Errorf("%s reads back differently:\n%s\n%s", e.Type, b, b2)
 		}
 	}
-	for k := EvMonitoringImpaired; k < EvMeasurementInvalid; k++ {
+	for k := EvMonitoringImpaired; k <= EvMeasurementInvalid; k++ {
 		if detailsFor(k) == nil {
 			t.Errorf("%s has no details type", k)
 		}
 	}
 	var e Event
-	if err := json.Unmarshal([]byte(`{"type":"MEASUREMENT_INVALID","details":{"x":1}}`), &e); err == nil {
-		t.Error("details on an event kind that carries none were accepted")
+	if err := json.Unmarshal([]byte(`{"type":"MEASUREMENT_INVALID","details":{"scope":5}}`), &e); err == nil {
+		t.Error("details of an unknown kind were accepted")
 	}
 	if err := json.Unmarshal([]byte(`{"type":"FLOW_DWON"}`), &e); err == nil {
 		t.Error("an unknown event type was accepted")
+	}
+}
+
+// A value that no constant has must not panic in String or Row: both draw
+// data the code does not control (a snapshot from another build, a
+// corrupt one), and a panic there would take the screen down.
+func TestEnumOutOfRange(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		got  string
+		want string
+	}{
+		{"role", Role(250).String(), "core.Role(250)"},
+		{"invalid reason", InvalidReason(250).String(), "core.InvalidReason(250)"},
+		{"availability", Avail(250).String(), "core.Avail(250)"},
+		{"quality", Quality(250).String(), "core.Quality(250)"},
+		{"flow state", FState(250).String(), "core.FState(250)"},
+		{"endpoint state", EPState(250).String(), "core.EPState(250)"},
+		{"scope", Scope(250).String(), "core.Scope(250)"},
+		{"route state", GState(250).String(), "core.GState(250)"},
+		{"route level", Level(250).String(), "core.Level(250)"},
+		{"row state", RowState(250).String(), "core.RowState(250)"},
+		{"hop kind", HopKind(250).String(), "core.HopKind(250)"},
+		{"heterogeneity", Hetero(250).String(), "core.Hetero(250)"},
+		{"reason", Reason(250).String(), "core.Reason(250)"},
+		{"route change", RouteChange(250).String(), "core.RouteChange(250)"},
+		{"localization level", LocLevel(250).String(), "core.LocLevel(250)"},
+		{"event", EventKind(250).String(), "core.EventKind(250)"},
+		{"probe class", Class(250).String(), "core.Class(250)"},
+		{"outcome", Outcome(250).String(), "core.Outcome(250)"},
+		{"skip reason", SkipReason(250).String(), "core.SkipReason(250)"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.what, tc.got, tc.want)
+		}
+	}
+	if s := FState(250).Row(); s != RowUnknown {
+		t.Errorf("an out-of-range flow state rows as %s, want UNKNOWN", s)
+	}
+	if s := GState(250).Row(); s != RowUnknown {
+		t.Errorf("an out-of-range route state rows as %s, want UNKNOWN", s)
+	}
+	if s := EPState(250).Row(); s != RowUnknown {
+		t.Errorf("an out-of-range endpoint state rows as %s, want UNKNOWN", s)
 	}
 }

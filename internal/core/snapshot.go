@@ -88,8 +88,8 @@ type HopSnap struct {
 	Server    string       `json:"server,omitempty"`   // server rows: its name
 	AppNote   string       `json:"app_note,omitempty"` // DST and server rows: what the --app plugin noted
 	Others    []netip.Addr `json:"other_responders,omitempty"`
-	Sent      uint32       `json:"sent"`
-	Replies   uint32       `json:"replies"`
+	Sent      uint64       `json:"sent"`
+	Replies   uint64       `json:"replies"`
 	LossOK    bool         `json:"-"`
 	Loss      *float64     `json:"apparent_loss"`
 	Last      uint32       `json:"rtt_last_us"`
@@ -103,7 +103,7 @@ type HopSnap struct {
 	Through   []netip.Addr `json:"also_answered_by,omitempty"` // routers of later TTLs that answered probes sent with this TTL too
 	Stale     bool         `json:"stale,omitempty"`
 	RateLimit bool         `json:"possible_icmp_rate_limit,omitempty"`
-	LowConf   uint32       `json:"quote_seq_mismatch,omitempty"`
+	LowConf   uint64       `json:"quote_seq_mismatch,omitempty"`
 	Unreach   bool         `json:"icmp_unreachable,omitempty"`
 	// MPLS is the label stack the router reported (RFC 4950), outermost
 	// first. MPLSStacks lists every different stack when the ports whose
@@ -313,7 +313,7 @@ func (c *Core) Snapshot(o SnapOpts) *Snapshot {
 		}
 	}
 	if c.M.LagN > 0 {
-		s.LagAvgMs = float64(c.M.LagSum/Mono(c.M.LagN)) / 1e6
+		s.LagAvgMs = float64(c.M.LagSum) / float64(c.M.LagN) / 1e6
 	}
 	s.LagMaxMs = float64(c.M.LagMax) / 1e6
 	s.Events = append([]Event(nil), c.ev.recent...)
@@ -701,6 +701,82 @@ func (c *Core) groupSnap(g *Group) GroupSnap {
 	return s
 }
 
+// treeLayout: a route as the tree draws it. parts is its canonical
+// signature, with a wildcard hop at a TTL every answering route agrees on
+// drawn as that router (typically the first hops) — not as a separate
+// branch — and every route shares the row of a common prefix. The TTLs of a
+// row are therefore keyed by the displayed elements, not by the route.
+type treeLayout struct {
+	groups []*Group
+	parts  [][]hopElem
+}
+
+func newTreeLayout(ep *Endpoint) treeLayout {
+	var tl treeLayout
+	for _, g := range ep.groups {
+		if len(g.Sig.hops) == 0 && !g.Sig.distKnown {
+			continue
+		}
+		tl.groups = append(tl.groups, g)
+	}
+	sole := map[int]netip.Addr{}
+	conflict := map[int]bool{}
+	for _, g := range tl.groups {
+		for i, e := range g.Sig.hops {
+			if e.kind != eKnown {
+				continue
+			}
+			if x, ok := sole[i]; ok && x != e.addr {
+				conflict[i] = true
+			}
+			sole[i] = e.addr
+		}
+	}
+	for _, g := range tl.groups {
+		parts := slices.Clone(g.Sig.elems)
+		for i := range parts {
+			if a, ok := sole[i]; ok && (parts[i].kind == eUnknown || parts[i].kind == eSilent) && !conflict[i] {
+				parts[i] = hopElem{kind: eKnown, addr: a}
+			}
+		}
+		tl.parts = append(tl.parts, parts)
+	}
+	return tl
+}
+
+// pool returns the ports whose hop numbers the tree row at TTL t on the
+// route of f sums: the ports of every route whose displayed elements agree
+// with f's route up to t (one tree node). A flow outside the layout (no
+// group, a TTL past its route) pools alone.
+func (tl *treeLayout) pool(f *Flow, t TTL) []*Flow {
+	gi := -1
+	for i, g := range tl.groups {
+		if g == f.group {
+			gi = i
+			break
+		}
+	}
+	if gi < 0 || t < 1 {
+		return []*Flow{f}
+	}
+	dst := int(t) == len(tl.parts[gi])+1 // the route's DST row is not shared
+	var out []*Flow
+	for i, g := range tl.groups {
+		if !dst && (int(t) > len(tl.parts[i]) || !slices.Equal(tl.parts[i][:t], tl.parts[gi][:t])) {
+			continue
+		}
+		if dst && g != tl.groups[gi] {
+			continue
+		}
+		out = append(out, g.Members...)
+		out = append(out, g.Tentative...)
+	}
+	if len(out) == 0 || t > TTL(len(tl.parts[gi]))+1 {
+		return []*Flow{f}
+	}
+	return out
+}
+
 // buildTree renders PathGroups as a tree: shared prefixes are shown once
 // and the tree branches where observed routes differ. Without topology no
 // tree is invented.
@@ -713,43 +789,17 @@ func (c *Core) buildTree(ep *Endpoint) []TreeRow {
 		ends     []*Group
 	}
 	root := &node{}
-	var groups []*Group
-	for _, g := range ep.groups {
-		if len(g.Sig.hops) == 0 && !g.Sig.distKnown {
-			continue
-		}
-		groups = append(groups, g)
-	}
+	tl := newTreeLayout(ep)
+	groups := tl.groups
 	if len(groups) == 0 {
 		return nil
 	}
-	// Display: a TTL where every route that answered shows the same router
-	// (typically the first hops) is drawn as that router for routes whose
-	// probe there was not answered — not as a separate branch.
-	sole := map[int]netip.Addr{}
-	conflict := map[int]bool{}
-	for _, g := range groups {
-		for i, e := range g.Sig.hops {
-			if e.kind != eKnown {
-				continue
-			}
-			if x, ok := sole[i]; ok && x != e.addr {
-				conflict[i] = true
-			}
-			sole[i] = e.addr
-		}
-	}
-	for _, g := range groups {
+	for gi, g := range groups {
 		fl := append(append([]*Flow{}, g.Members...), g.Tentative...)
 		n := root
 		// The route as its canonical elements: the tree is built from
 		// them, never from the signature's text.
-		parts := slices.Clone(g.Sig.elems)
-		for i := range parts {
-			if a, ok := sole[i]; ok && (parts[i].kind == eUnknown || parts[i].kind == eSilent) && !conflict[i] {
-				parts[i] = hopElem{kind: eKnown, addr: a}
-			}
-		}
+		parts := tl.parts[gi]
 		for i, el := range parts {
 			var ch *node
 			for _, x := range n.children {
@@ -912,7 +962,7 @@ const (
 
 // lossElevated: lost of n unanswered is significantly more than nothing
 // (the rule of the loss analysis: Wilson lower bound above 5 %).
-func lossElevated(lost, n uint32) bool {
+func lossElevated(lost, n uint64) bool {
 	if n < 5 {
 		return false
 	}
@@ -1051,7 +1101,7 @@ func (c *Core) e2eFlowsAsHop(fl []*Flow, h *HopSnap) {
 	if valid == 0 {
 		return
 	}
-	h.Sent, h.Replies = uint32(valid), uint32(valid-fail)
+	h.Sent, h.Replies = uint64(valid), uint64(valid-fail)
 	l := float64(fail) / float64(valid)
 	h.Loss, h.LossOK = &l, true
 	h.RTTShift, h.RTTSpike = h.rttUp, spike && !h.rttUp

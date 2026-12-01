@@ -1,10 +1,15 @@
 package cli
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +172,59 @@ func TestPreflightSkipsBusyPorts(t *testing.T) {
 	}
 }
 
+// Rates, probes in flight and source ports have upper bounds: an absurd
+// value is refused by name, not accepted and then clamped silently.
+func TestBuildLimits(t *testing.T) {
+	for _, args := range [][]string{
+		{"-r", "--pps", "100001", "127.0.0.1"},
+		{"-r", "--endpoint-pps", "100001", "127.0.0.1"},
+		{"-r", "--responder-pps", "100001", "127.0.0.1"},
+		{"-r", "--max-inflight", "1048577", "127.0.0.1"},
+		{"-r", "--sport-range", "20000-65535", "127.0.0.1"},
+		{"-r", "--src-ports", "1,65535", "127.0.0.1"},
+	} {
+		f, targets, err := parseArgs(args, nil)
+		if err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if _, err := Build(f, targets, io.Discard, io.Discard); err == nil {
+			t.Errorf("%v accepted", args)
+		}
+	}
+}
+
+// A source port range is at most sys.MaxBlockPorts wide: every granule in it
+// costs a listener, and both default ranges fit.
+func TestSourcePortLimits(t *testing.T) {
+	for _, r := range []string{"20000-24095", "24100-28195"} {
+		if _, err := parseRange(r); err != nil {
+			t.Errorf("%s: %v", r, err)
+		}
+	}
+	for _, r := range []string{"20000-24096", "1-65535"} {
+		if _, err := parseRange(r); err == nil {
+			t.Errorf("%s accepted", r)
+		}
+	}
+}
+
+func TestSourcePortListLimit(t *testing.T) {
+	var b strings.Builder
+	for p := 1000; p < 1000+4096; p++ {
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d", p)
+	}
+	if _, err := parseList(b.String()); err != nil {
+		t.Fatalf("4096 ports: %v", err)
+	}
+	b.WriteString(",7000")
+	if _, err := parseList(b.String()); err == nil {
+		t.Fatal("4097 ports accepted")
+	}
+}
+
 func TestModuleVersion(t *testing.T) {
 	bi := func(v string, settings ...string) *debug.BuildInfo {
 		b := &debug.BuildInfo{Main: debug.Module{Version: v}}
@@ -236,5 +294,77 @@ func TestSplitArgs(t *testing.T) {
 		if got := splitArgs(in); !slices.Equal(got, want) {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
+	}
+}
+
+// The anycast debug dump is written owner-only and never through a
+// symbolic link: it is written by mpmtr, often as root, into a path from
+// the environment.
+func TestWriteDebugFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "anycast.json")
+	if err := writeDebugFile(path, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("mode %o, want 600", perm)
+	}
+	link := filepath.Join(dir, "link.json")
+	target := filepath.Join(dir, "target.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDebugFile(link, []byte("{}")); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatal("the symlink target was created")
+	}
+}
+
+// A panic on the measuring-loop goroutine must not take the process down
+// from there: the deferred restore of ui.Run runs only when the UI's
+// context ends. guardLoop captures the panic and cancels that context
+// before it hands the panic back to runLive, which closes the runtime and
+// reports it; the screen is restored in between.
+func TestGuardLoopCapturesPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	restored := false // stands for the deferred restore of ui.Run
+	wait := guardLoop(func() { panic("boom") }, func() {
+		restored = true // the terminal goes back first
+		cancel()
+	})
+	p := wait()
+	if p == nil || p.value == nil {
+		t.Fatal("the panic was not captured: it would have killed the process")
+	}
+	if p.value.(string) != "boom" {
+		t.Errorf("panic value %v, want boom", p.value)
+	}
+	if !strings.Contains(string(p.stack), "TestGuardLoopCapturesPanic") {
+		t.Errorf("the stack does not name the panicking function:\n%s", p.stack)
+	}
+	if !restored {
+		t.Error("the restore did not run before the panic was reported")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("the context was not cancelled: the screen would stay in raw mode")
+	}
+
+	doneCtx, doneCancel := context.WithCancel(context.Background())
+	if p := guardLoop(func() {}, doneCancel)(); p != nil {
+		t.Errorf("a normal return left a panic behind: %v", p.value)
+	}
+	select {
+	case <-doneCtx.Done():
+	default:
+		t.Error("the context was not cancelled after a normal return")
 	}
 }

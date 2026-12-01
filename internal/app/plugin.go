@@ -63,6 +63,7 @@ type Plugin struct {
 	loopDone      chan struct{} // closed when readLoop has returned; nil before it starts
 	noteW         atomic.Int32  // widest note a result carried
 	errTail       *tail
+	closeOnce     sync.Once // the descriptor is closed once: its number goes to the next socket
 }
 
 // A plugin that answers nothing keeps the sockets it was handed, and a
@@ -264,28 +265,35 @@ func (p *Plugin) Check(id uint64, conn int, m pluginMsg, timeout time.Duration) 
 	}
 }
 
-// Close stops the plugin.
+// Close stops the plugin. A second call does nothing: the descriptor's
+// number may belong to another socket by then.
 func (p *Plugin) Close() {
-	if p.cmd != nil && p.cmd.Process != nil {
-		p.cmd.Process.Kill()
-	}
-	// The read loop must be done with the descriptor before it is closed:
-	// its number goes to the next socket opened, and a loop still reading
-	// it would take that socket's messages (another plugin's hello).
-	// Shutdown wakes a loop waiting in recvmsg.
-	unix.Shutdown(p.fd, unix.SHUT_RDWR)
-	if p.loopDone != nil {
-		<-p.loopDone
-	}
-	unix.Close(p.fd)
+	p.closeOnce.Do(func() {
+		if p.cmd != nil && p.cmd.Process != nil {
+			p.cmd.Process.Kill()
+		}
+		// The read loop must be done with the descriptor before it is closed:
+		// its number goes to the next socket opened, and a loop still reading
+		// it would take that socket's messages (another plugin's hello).
+		// Shutdown wakes a loop waiting in recvmsg.
+		unix.Shutdown(p.fd, unix.SHUT_RDWR)
+		if p.loopDone != nil {
+			<-p.loopDone
+		}
+		unix.Close(p.fd)
+	})
 }
 
-// tail keeps the last lines of the plugin's stderr for diagnostics.
+// tail keeps the last lines of the plugin's stderr for diagnostics. The
+// text is shown on a terminal, so control characters are dropped and a
+// line is cut to tailLineMax characters.
 type tail struct {
 	mu    sync.Mutex
 	lines []string
 	max   int
 }
+
+const tailLineMax = 200
 
 func (t *tail) read(r io.Reader) {
 	if r == nil {
@@ -293,13 +301,21 @@ func (t *tail) read(r io.Reader) {
 	}
 	s := bufio.NewScanner(r)
 	for s.Scan() {
+		line := clean(s.Text(), tailLineMax)
+		if line == "" {
+			continue
+		}
 		t.mu.Lock()
-		t.lines = append(t.lines, s.Text())
+		t.lines = append(t.lines, line)
 		if len(t.lines) > t.max {
 			t.lines = t.lines[1:]
 		}
 		t.mu.Unlock()
 	}
+	// The scanner stops at a line over its limit: keep draining the pipe,
+	// or a plugin writing much to stderr would block there and stop
+	// answering.
+	io.Copy(io.Discard, r)
 }
 
 func (t *tail) String() string {

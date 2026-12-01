@@ -158,7 +158,7 @@ func (s *eventSink) flush(force bool) {
 	s.pf, s.pr, s.inv = nil, nil, nil
 
 	for _, f := range inv {
-		s.emit(Event{Type: EvMonitoringImpaired, Key: fmt.Sprintf("%s/%s:%d/invalid", f.EP.Target, f.Name(), f.SPort()),
+		s.emit(Event{Type: EvMeasurementInvalid, Key: fmt.Sprintf("%s/%s:%d/invalid", f.EP.Target, f.Name(), f.SPort()),
 			Endpoint: f.EP.Target, Flows: []FlowRef{ref(f, EvMeasurementInvalid)},
 			Details: &MonitorDetails{Reason: f.invalid, Scope: "flow"}})
 	}
@@ -470,7 +470,7 @@ func (*RouteDetails) eventDetails()        {}
 // (nil: none).
 func detailsFor(k EventKind) EventDetails {
 	switch k {
-	case EvMonitoringImpaired, EvMonitoringRecovered:
+	case EvMonitoringImpaired, EvMonitoringRecovered, EvMeasurementInvalid:
 		return &MonitorDetails{}
 	case EvLocalization:
 		return &LocalizationDetails{}

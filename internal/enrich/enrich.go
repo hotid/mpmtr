@@ -45,6 +45,12 @@ type Options struct {
 	Warn     func(string)
 }
 
+// addrCap bounds the per-address tables. A route has a few dozen hops, but
+// a long run over changing routes keeps adding addresses; the oldest are
+// forgotten so the maps cannot grow without a bound (16k entries are about
+// a megabyte, far more than any live route tree names).
+const addrCap = 16384
+
 // Enricher looks addresses up. The zero of *Enricher (nil) knows nothing.
 type Enricher struct {
 	opt  Options
@@ -52,12 +58,15 @@ type Enricher struct {
 	mu   sync.Mutex
 	info map[netip.Addr]Info
 	seen map[netip.Addr]bool
-	asnQ []netip.Addr
-	busy int // whois batches in flight
-	kick chan struct{}
-	ix   *ixTable
-	stop chan struct{}
-	warn sync.Map // warnings already given
+	// order is the insertion order of seen, to forget the oldest entries
+	// once there are more than addrCap.
+	order []netip.Addr
+	asnQ  []netip.Addr
+	busy  int // whois batches in flight
+	kick  chan struct{}
+	ix    *ixTable
+	stop  chan struct{}
+	warn  sync.Map // warnings already given
 }
 
 // New opens the .mmdb files and starts the background sources.
@@ -147,6 +156,13 @@ func (e *Enricher) Lookup(a netip.Addr) (Info, bool) {
 	if !e.seen[a] {
 		e.seen[a] = true
 		e.info[a] = e.offline(a)
+		e.order = append(e.order, a)
+		if len(e.order) > addrCap { // forget the oldest address
+			old := e.order[0]
+			e.order = e.order[1:]
+			delete(e.seen, old)
+			delete(e.info, old)
+		}
 		if e.opt.ASN && Public(a) && e.info[a].ASN == 0 {
 			e.asnQ = append(e.asnQ, a)
 			select {

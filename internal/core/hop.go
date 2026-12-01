@@ -16,10 +16,10 @@ type respCount struct {
 
 // HopStat holds the observations of one (flow, TTL) within a route version.
 type HopStat struct {
-	Sent, Replies, Timeouts uint32
-	Cancelled, Other        uint32 // cancelled / impaired / local / weak: never loss
-	LowConf                 uint32 // quote_seq_mismatch fallback matches
-	Dest                    uint32 // destination reached at this TTL
+	Sent, Replies, Timeouts uint64
+	Cancelled, Other        uint64 // cancelled / impaired / local / weak: never loss
+	LowConf                 uint64 // quote_seq_mismatch fallback matches
+	Dest                    uint64 // destination reached at this TTL
 	resp                    [4]respCount
 	cur, pending            netip.Addr
 	pendN                   uint8
@@ -299,7 +299,14 @@ func (c *Core) tryBurst(f *Flow, ht Mono) (hopResult, bool) {
 	}
 	if sw.burstEnd == 0 {
 		c.skipSharedPrefix(f)
+		// A discovery burst is bounded by the shortest known path length of
+		// the endpoint: its own flow's length is still unknown there. A focus
+		// trace knows its own length — bursting up to it stays short of its
+		// destination, and a shorter sibling route must not cut it.
 		d := f.EP.minDist()
+		if sw.focus {
+			d = f.route.distance
+		}
 		if d == 0 && f.EP.distHint >= 5 {
 			// No traced length yet: stay 2 TTLs below the length estimated
 			// from the destination's reply TTL (reverse path may differ).
@@ -575,6 +582,12 @@ func (c *Core) nextHopTTL(f *Flow, cl Class) TTL {
 	if cl == ClassCensus {
 		return TTL(c.cfg.E2ETTL)
 	}
+	if f.sw != nil && f.sw.focus {
+		// The serial fallback of a focus trace walks its own sweep TTL by
+		// TTL: the refresh rotation below would leave the sweep at its first
+		// TTL forever (sweepStep ignores probes of other TTLs).
+		return f.sw.ttl
+	}
 	if cl != ClassRefresh {
 		c.skipSharedPrefix(f)
 		return f.sw.ttl
@@ -700,11 +713,19 @@ func (c *Core) tryHop(f *Flow) hopResult {
 		return hopNoWork
 	}
 	ht := c.cfgDur(c.cfg.HopTimeout)
-	if (cl == ClassDiscovery || (f.sw != nil && f.sw.focus)) && !(f.Role.Monitored() && !c.cfg.ReportCountReached(f) && f.nextE2E-c.now-Mono(2*time.Millisecond) < ht) {
+	focus := f.sw != nil && f.sw.focus
+	// The parallel pass of a focus trace is not held back by the E2E slot:
+	// its burst probes never reach the destination and take no active slot
+	// (see sendProbe), so they cannot delay the end-to-end probe. Falling
+	// through to the serial refresh below would instead crawl one TTL per
+	// interval, which is what the focus exists to avoid.
+	room := !(f.Role.Monitored() && !c.cfg.ReportCountReached(f) && f.nextE2E-c.now-Mono(2*time.Millisecond) < ht)
+	if (cl == ClassDiscovery && room) || focus {
 		if r, ok := c.tryBurst(f, ht); ok {
 			return r
 		}
 	}
+	// A serial hop probe does take the active slot: it waits for the E2E.
 	if f.Role.Monitored() && !c.cfg.ReportCountReached(f) {
 		room := f.nextE2E - c.now - Mono(2*time.Millisecond)
 		if room < ht {
@@ -712,7 +733,7 @@ func (c *Core) tryHop(f *Flow) hopResult {
 			return hopDeferred // re-offered when the next E2E completes
 		}
 	}
-	if cl == ClassRefresh {
+	if cl == ClassRefresh && !focus {
 		iv := c.cfgDur(c.cfg.Interval)
 		if f.hopLastSent != 0 && c.now-f.hopLastSent < iv && !f.traceSlot {
 			f.retryAt = f.hopLastSent + iv
@@ -898,9 +919,6 @@ func (c *Core) observeResponder(f *Flow, t TTL, a netip.Addr) {
 		h.pendN++
 	} else {
 		h.pending, h.pendN = a, 1
-	}
-	if h.multi() >= 2 && h.pendN < 2 {
-		return
 	}
 	if h.pendN < 2 {
 		return

@@ -118,41 +118,133 @@ func (r *Router) Lookup(dst netip.Addr, sport, dport wire.Port) (RouteResult, er
 		return RouteResult{}, err
 	}
 	for {
-		n, _, err := unix.Recvfrom(r.fd, r.buf, 0)
+		b, err := r.recv()
 		if err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
-			return RouteResult{}, fmt.Errorf("netlink recv: %w", err)
+			return RouteResult{}, err
 		}
-		b := r.buf[:n]
-		for len(b) >= 16 {
-			l := int(binary.LittleEndian.Uint32(b[0:]))
-			typ := binary.LittleEndian.Uint16(b[4:])
-			seq := binary.LittleEndian.Uint32(b[8:])
-			if l < 16 || l > len(b) {
-				return RouteResult{}, errors.New("netlink: malformed")
-			}
-			body := b[16:l]
-			b = b[(l+3)&^3:]
-			if seq != r.seq {
+		msgs, err := splitNetlink(b)
+		if err != nil {
+			return RouteResult{}, err
+		}
+		for _, m := range msgs {
+			if m.seq != r.seq {
 				continue
 			}
-			switch typ {
+			switch m.typ {
 			case unix.NLMSG_ERROR:
-				if len(body) >= 4 {
-					if e := int32(binary.LittleEndian.Uint32(body)); e != 0 {
-						return RouteResult{}, fmt.Errorf("route lookup %s: %w", dst, syscall.Errno(-e))
-					}
+				if e := m.errno(); e != 0 {
+					return RouteResult{}, fmt.Errorf("route lookup %s: %w", dst, syscall.Errno(-e))
 				}
 			case unix.RTM_NEWROUTE:
-				return r.parse(body, fam)
+				return r.parse(m.body)
 			}
 		}
 	}
 }
 
-func (r *Router) parse(body []byte, fam uint8) (RouteResult, error) {
+// netlinkMsg is one message of a netlink datagram.
+type netlinkMsg struct {
+	typ  uint16
+	seq  uint32
+	body []byte
+}
+
+// errno is the message's error code (NLMSG_ERROR carries an int32 first).
+func (m netlinkMsg) errno() int32 {
+	if len(m.body) < 4 {
+		return 0
+	}
+	return int32(binary.LittleEndian.Uint32(m.body))
+}
+
+// splitNetlink cuts a datagram into messages, checking every message length
+// and its alignment padding against the datagram's length before slicing:
+// a truncated or corrupt datagram is an error, never a slice past its end.
+func splitNetlink(b []byte) ([]netlinkMsg, error) {
+	var msgs []netlinkMsg
+	for len(b) >= 16 {
+		l := int(binary.LittleEndian.Uint32(b[0:]))
+		if l < 16 || l > len(b) {
+			return nil, errors.New("netlink: malformed")
+		}
+		next := (l + 3) &^ 3 // NLMSG_ALIGN
+		if next > len(b) {
+			return nil, errors.New("netlink: malformed")
+		}
+		msgs = append(msgs, netlinkMsg{
+			typ:  binary.LittleEndian.Uint16(b[4:]),
+			seq:  binary.LittleEndian.Uint32(b[8:]),
+			body: b[16:l],
+		})
+		b = b[next:]
+	}
+	return msgs, nil
+}
+
+// routerBufMax caps an answer netlink may send: a route table of ours is
+// far smaller, and a broken size must not turn into a huge allocation.
+const routerBufMax = 1 << 20
+
+// recv reads one netlink datagram into r.buf. Its size is asked first
+// without consuming it (MSG_PEEK|MSG_TRUNC): an answer that grew past the
+// buffer is read into a buffer that fits, never parsed truncated.
+func (r *Router) recv() ([]byte, error) {
+	for {
+		n, _, _, _, err := unix.Recvmsg(r.fd, nil, nil, unix.MSG_PEEK|unix.MSG_TRUNC)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return nil, fmt.Errorf("netlink recv: %w", err)
+		}
+		if n > len(r.buf) {
+			if n > routerBufMax {
+				return nil, fmt.Errorf("netlink answer is %d bytes, over the %d-byte limit", n, routerBufMax)
+			}
+			r.buf = make([]byte, n)
+		}
+		n, _, flags, _, err := unix.Recvmsg(r.fd, r.buf, nil, 0)
+		if err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return nil, fmt.Errorf("netlink recv: %w", err)
+		}
+		if flags&unix.MSG_TRUNC != 0 {
+			continue // it grew between the two calls: ask its size again
+		}
+		return r.buf[:n], nil
+	}
+}
+
+// parse turns the rtmsg body of a route answer into a result, then applies
+// what the router itself adds: the bound source address, the interface MTU.
+func (r *Router) parse(body []byte) (RouteResult, error) {
+	res, err := parseRoute(body)
+	if err != nil {
+		return res, err
+	}
+	if r.Src.IsValid() {
+		res.Src = r.Src
+	}
+	if !res.Src.IsValid() {
+		return res, errors.New("route lookup returned no source address")
+	}
+	res.Src = res.Src.Unmap()
+	if res.Oif > 0 {
+		if mtu, ok := r.cache[res.Oif]; ok {
+			res.MTU = mtu
+		} else if ifc, err := net.InterfaceByIndex(res.Oif); err == nil {
+			res.MTU = ifc.MTU
+			r.cache[res.Oif] = ifc.MTU
+		}
+	}
+	return res, nil
+}
+
+// parseRoute parses the rtmsg body of an RTM_NEWROUTE answer: a pure
+// function of the bytes, its lengths checked before every slice.
+func parseRoute(body []byte) (RouteResult, error) {
 	var res RouteResult
 	if len(body) < 12 {
 		return res, errors.New("netlink: short rtmsg")
@@ -168,6 +260,10 @@ func (r *Router) parse(body []byte, fam uint8) (RouteResult, error) {
 		l := int(binary.LittleEndian.Uint16(a[0:]))
 		t := binary.LittleEndian.Uint16(a[2:])
 		if l < 4 || l > len(a) {
+			break
+		}
+		next := (l + 3) &^ 3 // RTA_ALIGN; checked before the slice
+		if next > len(a) {
 			break
 		}
 		d := a[4:l]
@@ -189,28 +285,23 @@ func (r *Router) parse(body []byte, fam uint8) (RouteResult, error) {
 				res.Src, _ = netip.AddrFromSlice(d)
 			}
 		}
-		a = a[(l+3)&^3:]
-	}
-	if r.Src.IsValid() {
-		res.Src = r.Src
-	}
-	if !res.Src.IsValid() {
-		return res, errors.New("route lookup returned no source address")
-	}
-	res.Src = res.Src.Unmap()
-	if res.Oif > 0 {
-		if mtu, ok := r.cache[res.Oif]; ok {
-			res.MTU = mtu
-		} else if ifc, err := net.InterfaceByIndex(res.Oif); err == nil {
-			res.MTU = ifc.MTU
-			r.cache[res.Oif] = ifc.MTU
-		}
+		a = a[next:]
 	}
 	return res, nil
 }
 
 // Close closes the socket.
-func (r *Router) Close() { unix.Close(r.fd) }
+// Close closes the netlink socket once: a second call does nothing, since
+// the descriptor's number may belong to another socket by then.
+func (r *Router) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fd < 0 {
+		return
+	}
+	unix.Close(r.fd)
+	r.fd = -1
+}
 
 // WatchChanges subscribes to link/address/route/rule notifications and
 // signals ch (non-blocking) on each batch, and also when the kernel had to
@@ -302,35 +393,25 @@ func (r *Router) FIBNexthops(dst netip.Addr) (nhs []Nexthop, ok bool, err error)
 		return nil, false, err
 	}
 	for {
-		n, _, err := unix.Recvfrom(r.fd, r.buf, 0)
+		b, err := r.recv()
 		if err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
 			return nil, false, err
 		}
-		b := r.buf[:n]
-		for len(b) >= 16 {
-			l := int(binary.LittleEndian.Uint32(b[0:]))
-			typ := binary.LittleEndian.Uint16(b[4:])
-			seq := binary.LittleEndian.Uint32(b[8:])
-			if l < 16 || l > len(b) {
-				return nil, false, errors.New("netlink: malformed")
-			}
-			body := b[16:l]
-			b = b[(l+3)&^3:]
-			if seq != r.seq {
+		msgs, err := splitNetlink(b)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, m := range msgs {
+			if m.seq != r.seq {
 				continue
 			}
-			switch typ {
+			switch m.typ {
 			case unix.NLMSG_ERROR:
-				if len(body) >= 4 {
-					if e := int32(binary.LittleEndian.Uint32(body)); e != 0 {
-						return nil, false, syscall.Errno(-e)
-					}
+				if e := m.errno(); e != 0 {
+					return nil, false, syscall.Errno(-e)
 				}
 			case unix.RTM_NEWROUTE:
-				return parseNexthops(body)
+				return parseNexthops(m.body)
 			}
 		}
 	}
@@ -350,6 +431,10 @@ func parseNexthops(body []byte) ([]Nexthop, bool, error) {
 		if l < 4 || l > len(a) {
 			break
 		}
+		next := (l + 3) &^ 3 // RTA_ALIGN; checked before the slice
+		if next > len(a) {
+			break
+		}
 		d := a[4:l]
 		switch t {
 		case unix.RTA_OIF:
@@ -366,6 +451,10 @@ func parseNexthops(body []byte) ([]Nexthop, bool, error) {
 				if nl < 8 || nl > len(d) {
 					break
 				}
+				nnext := (nl + 3) &^ 3
+				if nnext > len(d) {
+					break
+				}
 				nh := Nexthop{Oif: int(int32(binary.LittleEndian.Uint32(d[4:])))}
 				at := d[8:nl]
 				for len(at) >= 4 {
@@ -373,16 +462,20 @@ func parseNexthops(body []byte) ([]Nexthop, bool, error) {
 					if al < 4 || al > len(at) {
 						break
 					}
+					anext := (al + 3) &^ 3
+					if anext > len(at) {
+						break
+					}
 					if binary.LittleEndian.Uint16(at[2:]) == unix.RTA_GATEWAY {
 						nh.Gateway, _ = netip.AddrFromSlice(at[4:al])
 					}
-					at = at[(al+3)&^3:]
+					at = at[anext:]
 				}
 				multi = append(multi, nh)
-				d = d[(nl+3)&^3:]
+				d = d[nnext:]
 			}
 		}
-		a = a[(l+3)&^3:]
+		a = a[next:]
 	}
 	if len(multi) > 0 {
 		return multi, true, nil

@@ -21,12 +21,24 @@ func PortRange() (lo, hi int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	f := strings.Fields(string(b))
+	return ParsePortRange(string(b))
+}
+
+// ParsePortRange parses the contents of ip_local_port_range: two decimal
+// ports, low first. A malformed line is an error, never a silent 0.
+func ParsePortRange(s string) (lo, hi int, err error) {
+	f := strings.Fields(s)
 	if len(f) != 2 {
-		return 0, 0, fmt.Errorf("unexpected ip_local_port_range %q", b)
+		return 0, 0, fmt.Errorf("unexpected ip_local_port_range %q", strings.TrimSpace(s))
 	}
-	lo, _ = strconv.Atoi(f[0])
-	hi, _ = strconv.Atoi(f[1])
+	lo, err1 := strconv.Atoi(f[0])
+	hi, err2 := strconv.Atoi(f[1])
+	if err1 != nil || err2 != nil {
+		return 0, 0, fmt.Errorf("bad ip_local_port_range %q", strings.TrimSpace(s))
+	}
+	if lo < 1 || hi > 65535 || lo > hi {
+		return 0, 0, fmt.Errorf("ip_local_port_range %q is not 1 <= low <= high <= 65535", strings.TrimSpace(s))
+	}
 	return lo, hi, nil
 }
 

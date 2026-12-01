@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -40,11 +41,12 @@ type SenderOpts struct {
 type Sender struct {
 	// Warnings lists socket options that could not be set; the sender
 	// works without them.
-	Warnings []string
-	fd4, fd6 int
-	buf      [128]byte
-	oob4     map[int][]byte
-	oob6     map[int][]byte
+	Warnings  []string
+	fd4, fd6  int
+	buf       [128]byte
+	oob4      map[int][]byte
+	oob6      map[int][]byte
+	closeOnce sync.Once // a descriptor number may be reused: close only once
 }
 
 // NewSender opens the raw sockets for the requested families.
@@ -153,14 +155,17 @@ func (s *Sender) Send(t *wire.FlowTemplate, ifindex int, seq uint32, ttl uint8, 
 	return err
 }
 
-// Close closes the sockets.
+// Close closes the sockets. A second call does nothing: their numbers may
+// belong to other sockets by then.
 func (s *Sender) Close() {
-	if s.fd4 >= 0 {
-		unix.Close(s.fd4)
-	}
-	if s.fd6 >= 0 {
-		unix.Close(s.fd6)
-	}
+	s.closeOnce.Do(func() {
+		if s.fd4 >= 0 {
+			unix.Close(s.fd4)
+		}
+		if s.fd6 >= 0 {
+			unix.Close(s.fd6)
+		}
+	})
 }
 
 func addrFamily(a netip.Addr) int {

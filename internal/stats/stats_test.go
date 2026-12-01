@@ -108,6 +108,48 @@ func TestTokenBucket(t *testing.T) {
 	}
 }
 
+func TestTokenBucketNextAtLevel(t *testing.T) {
+	b := NewTokenBucket(2, 4)
+	now := int64(0)
+	// The full bucket already holds every level up to its burst.
+	for _, level := range []float64{1, 3, 4} {
+		if at := b.NextAtLevel(now, level); at != now {
+			t.Fatalf("level %v at full bucket: %d", level, at)
+		}
+	}
+	for b.Take(now) {
+	}
+	// Below 1 token the level is reached after (level-tokens)/rate seconds.
+	if at := b.NextAtLevel(now, 1); at < 4.9e8 || at > 5.1e8 {
+		t.Fatal("level 1", at)
+	}
+	if at := b.NextAtLevel(now, 3); at < 1.49e9 || at > 1.51e9 {
+		t.Fatal("level 3", at)
+	}
+	// A level at or below the current count is due now (no tokens were taken).
+	b.refill(now)
+	b.tokens = 2.5
+	if at := b.NextAtLevel(now, 2); at != now {
+		t.Fatal("level below the current count", at)
+	}
+	// Above the burst the level can never be reached, even after an idle
+	// long enough to fill the bucket.
+	b.tokens = 0
+	if at := b.NextAtLevel(now, 4.5); at != math.MaxInt64 {
+		t.Fatal("level above burst", at)
+	}
+	if at := b.NextAtLevel(now+100e9, 4.5); at != math.MaxInt64 {
+		t.Fatal("level above burst after a long idle", at)
+	}
+	// NextAt is NextAtLevel(now, 1).
+	b2 := NewTokenBucket(2, 2)
+	b2.Take(0)
+	b2.Take(0)
+	if a, c := b2.NextAt(0), b2.NextAtLevel(0, 1); a != c {
+		t.Fatal(a, c)
+	}
+}
+
 func TestLevel(t *testing.T) {
 	steady := func(n int, base uint32) []uint32 {
 		v := make([]uint32, n)
@@ -160,5 +202,20 @@ func TestLevel(t *testing.T) {
 	}
 	if sh, sp, _ := Level(v, 8); sh || sp {
 		t.Fatalf("faster: shift %v spike %v", sh, sp)
+	}
+	// A perfectly steady series has a zero MAD: the spread floor (50 µs,
+	// here 5 % of 5 ms) keeps a flicker from being called an anomaly, a
+	// real jump still passes.
+	v = make([]uint32, 40)
+	for i := range v {
+		v[i] = 5000
+	}
+	v[39] = 6000
+	if sh, sp, _ := Level(v, 8); sh || sp {
+		t.Fatalf("1 ms flicker on a steady 5 ms series: shift %v spike %v", sh, sp)
+	}
+	v[39] = 7000
+	if sh, sp, _ := Level(v, 8); sh || !sp {
+		t.Fatalf("2 ms jump on a steady 5 ms series: shift %v spike %v", sh, sp)
 	}
 }

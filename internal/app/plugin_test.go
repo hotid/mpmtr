@@ -223,3 +223,27 @@ func TestPluginRestart(t *testing.T) {
 		p.Close()
 	}
 }
+
+// Closing a plugin twice does not close a descriptor that took its number
+// after the first Close (the number is reused by the next socket opened).
+func TestPluginCloseTwice(t *testing.T) {
+	p, err := StartPlugin("/usr/bin/env", []string{"MPMTR_TEST_HOP_PLUGIN=app-hang", os.Args[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := p.fd
+	p.Close()
+	dup, err := unix.Dup(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dup != fd {
+		unix.Close(dup)
+		t.Skipf("the freed descriptor %d was not reused (got %d)", fd, dup)
+	}
+	defer unix.Close(dup)
+	p.Close()
+	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != nil {
+		t.Fatalf("a second Close closed descriptor %d: %v", dup, err)
+	}
+}

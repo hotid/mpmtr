@@ -26,6 +26,17 @@ func enumParse[T ~uint8](dst *T, b []byte, names []string) error {
 	return nil
 }
 
+// enumName is the name of an enumeration value. String is used to draw
+// data it does not control — a snapshot from a build that has more
+// constants, or a corrupt one — so a value with no name is shown as
+// Type(n), not as a panic.
+func enumName[T ~uint8](v T, names []string) string {
+	if int(v) >= len(names) {
+		return fmt.Sprintf("%T(%d)", v, v)
+	}
+	return names[v]
+}
+
 var (
 	roleNames        = []string{"candidate", "active", "retired"}
 	invalidNames     = []string{"", "local_nat", "local_seq_rewrite", "weak_or_unexpected_dominant", "local_route_changed", "egress_interface_mismatch"}
@@ -50,33 +61,33 @@ var (
 	heteroNames = []string{"", "heterogeneous", "no_detected_heterogeneity", "insufficient_data"}
 )
 
-func (r Role) String() string                { return roleNames[r] }
+func (r Role) String() string                { return enumName(r, roleNames) }
 func (r Role) MarshalText() ([]byte, error)  { return enumText(r, roleNames) }
 func (r *Role) UnmarshalText(b []byte) error { return enumParse(r, b, roleNames) }
-func (r InvalidReason) String() string       { return invalidNames[r] }
+func (r InvalidReason) String() string       { return enumName(r, invalidNames) }
 func (r InvalidReason) MarshalText() ([]byte, error) {
 	return enumText(r, invalidNames)
 }
 func (r *InvalidReason) UnmarshalText(b []byte) error { return enumParse(r, b, invalidNames) }
-func (a Avail) String() string                        { return availNames[a] }
+func (a Avail) String() string                        { return enumName(a, availNames) }
 func (a Avail) MarshalText() ([]byte, error)          { return enumText(a, availNames) }
 func (a *Avail) UnmarshalText(b []byte) error         { return enumParse(a, b, availNames) }
-func (q Quality) String() string                      { return qualityNames[q] }
+func (q Quality) String() string                      { return enumName(q, qualityNames) }
 func (q Quality) MarshalText() ([]byte, error)        { return enumText(q, qualityNames) }
 func (q *Quality) UnmarshalText(b []byte) error       { return enumParse(q, b, qualityNames) }
-func (s FState) String() string                       { return fstateNames[s] }
+func (s FState) String() string                       { return enumName(s, fstateNames) }
 func (s FState) MarshalText() ([]byte, error)         { return enumText(s, fstateNames) }
 func (s *FState) UnmarshalText(b []byte) error        { return enumParse(s, b, fstateNames) }
-func (s EPState) String() string                      { return epstateNames[s] }
+func (s EPState) String() string                      { return enumName(s, epstateNames) }
 func (s EPState) MarshalText() ([]byte, error)        { return enumText(s, epstateNames) }
 func (s *EPState) UnmarshalText(b []byte) error       { return enumParse(s, b, epstateNames) }
-func (s Scope) String() string                        { return scopeNames[s] }
+func (s Scope) String() string                        { return enumName(s, scopeNames) }
 func (s Scope) MarshalText() ([]byte, error)          { return enumText(s, scopeNames) }
 func (s *Scope) UnmarshalText(b []byte) error         { return enumParse(s, b, scopeNames) }
-func (g GState) String() string                       { return gstateNames[g] }
+func (g GState) String() string                       { return enumName(g, gstateNames) }
 func (g GState) MarshalText() ([]byte, error)         { return enumText(g, gstateNames) }
 func (g *GState) UnmarshalText(b []byte) error        { return enumParse(g, b, gstateNames) }
-func (l Level) String() string                        { return levelNames[l] }
+func (l Level) String() string                        { return enumName(l, levelNames) }
 func (l Level) MarshalText() ([]byte, error)          { return enumText(l, levelNames) }
 func (l *Level) UnmarshalText(b []byte) error         { return enumParse(l, b, levelNames) }
 
@@ -94,7 +105,7 @@ const (
 	RowNotMeasured // no measured port
 )
 
-func (s RowState) String() string                { return rowNames[s] }
+func (s RowState) String() string                { return enumName(s, rowNames) }
 func (s RowState) MarshalText() ([]byte, error)  { return enumText(s, rowNames) }
 func (s *RowState) UnmarshalText(b []byte) error { return enumParse(s, b, rowNames) }
 
@@ -111,7 +122,7 @@ const (
 	KindServer                  // a server behind the address (anycast)
 )
 
-func (k HopKind) String() string                { return hopKindNames[k] }
+func (k HopKind) String() string                { return enumName(k, hopKindNames) }
 func (k HopKind) MarshalText() ([]byte, error)  { return enumText(k, hopKindNames) }
 func (k *HopKind) UnmarshalText(b []byte) error { return enumParse(k, b, hopKindNames) }
 
@@ -125,24 +136,48 @@ const (
 	HeteroInsufficient               // too little data to say
 )
 
-func (h Hetero) String() string                { return heteroNames[h] }
+func (h Hetero) String() string                { return enumName(h, heteroNames) }
 func (h Hetero) MarshalText() ([]byte, error)  { return enumText(h, heteroNames) }
 func (h *Hetero) UnmarshalText(b []byte) error { return enumParse(h, b, heteroNames) }
 
 // Row is the state of a route as a row shows it.
 func (g GState) Row() RowState {
-	return [...]RowState{GUnknown: RowUnknown, GOK: RowOK, GLoss: RowLoss, GDown: RowDown}[g]
+	switch g {
+	case GOK:
+		return RowOK
+	case GLoss:
+		return RowLoss
+	case GDown:
+		return RowDown
+	}
+	return RowUnknown
 }
 
 // Row is the state of a flow as a row shows it. A flow whose measurement
 // cannot be trusted has no verdict.
 func (s FState) Row() RowState {
-	return [...]RowState{FUnknown: RowUnknown, FOK: RowOK, FLoss: RowLoss, FDown: RowDown, FInvalid: RowUnknown}[s]
+	switch s {
+	case FOK:
+		return RowOK
+	case FLoss:
+		return RowLoss
+	case FDown:
+		return RowDown
+	}
+	return RowUnknown
 }
 
 // Row is the state of an endpoint as a row shows it.
 func (s EPState) Row() RowState {
-	return [...]RowState{EPUnknown: RowUnknown, EPOK: RowOK, EPLoss: RowLoss, EPDown: RowDown}[s]
+	switch s {
+	case EPOK:
+		return RowOK
+	case EPLoss:
+		return RowLoss
+	case EPDown:
+		return RowDown
+	}
+	return RowUnknown
 }
 
 // FlowFlag is one of the remarks on a flow in the snapshot.
@@ -195,7 +230,7 @@ const (
 	ReasonAppDown                // TCP answers, the application checks fail in a row
 )
 
-func (r Reason) String() string                { return reasonNames[r] }
+func (r Reason) String() string                { return enumName(r, reasonNames) }
 func (r Reason) MarshalText() ([]byte, error)  { return enumText(r, reasonNames) }
 func (r *Reason) UnmarshalText(b []byte) error { return enumParse(r, b, reasonNames) }
 
@@ -211,7 +246,7 @@ const (
 	ChangeReset                 // the statistics were reset
 )
 
-func (r RouteChange) String() string                { return routeChangeNames[r] }
+func (r RouteChange) String() string                { return enumName(r, routeChangeNames) }
 func (r RouteChange) MarshalText() ([]byte, error)  { return enumText(r, routeChangeNames) }
 func (r *RouteChange) UnmarshalText(b []byte) error { return enumParse(r, b, routeChangeNames) }
 
@@ -229,7 +264,7 @@ const (
 	LocApplication // TCP answers on every failing port; only application checks fail: not a path fault
 )
 
-func (l LocLevel) String() string                { return locNames[l] }
+func (l LocLevel) String() string                { return enumName(l, locNames) }
 func (l LocLevel) MarshalText() ([]byte, error)  { return enumText(l, locNames) }
 func (l *LocLevel) UnmarshalText(b []byte) error { return enumParse(l, b, locNames) }
 
@@ -255,10 +290,10 @@ const (
 	EvRTTDegradation
 	EvRTTRecovered
 	EvRouteChanged
-	EvMeasurementInvalid // a flow's transition only
+	EvMeasurementInvalid // a flow's measurement is not trustworthy
 )
 
-func (k EventKind) String() string                { return eventNames[k] }
+func (k EventKind) String() string                { return enumName(k, eventNames) }
 func (k EventKind) MarshalText() ([]byte, error)  { return enumText(k, eventNames) }
 func (k *EventKind) UnmarshalText(b []byte) error { return enumParse(k, b, eventNames) }
 

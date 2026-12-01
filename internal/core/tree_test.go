@@ -105,7 +105,7 @@ func TestTreeStructure(t *testing.T) {
 // Loss and slow answers on a hop are marked only when they go on to the
 // destination, on every branch under the hop.
 func TestMarkDownstream(t *testing.T) {
-	hop := func(sent, replies uint32, up bool) *HopSnap {
+	hop := func(sent, replies uint64, up bool) *HopSnap {
 		return &HopSnap{Kind: KindHop, Sent: sent, Replies: replies, rttKnown: true, rttUp: up}
 	}
 	dst := func(loss, up bool) *HopSnap {

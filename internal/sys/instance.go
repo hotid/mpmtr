@@ -38,10 +38,20 @@ func (e *ErrBlockBusy) Error() string {
 
 const granule = 16
 
+// MaxBlockPorts is the widest source-port block LockPortBlock claims. Every
+// granule of 16 ports costs one listener and one goroutine, so a wider block
+// weighs on the process without protecting a port any run reaches: ports are
+// used in order and both the default ranges (256 and 2048 ports) stay well
+// below it.
+const MaxBlockPorts = 4096
+
 func granuleName(n int) string { return fmt.Sprintf("@mpmtr/ports16/%d", n) }
 
 // LockPortBlock claims [lo, hi]: all granules or none.
 func LockPortBlock(lo, hi wire.Port) (*PortBlockLock, error) {
+	if hi < lo || int(hi)-int(lo)+1 > MaxBlockPorts {
+		return nil, fmt.Errorf("source port block %d-%d: at most %d ports", lo, hi, MaxBlockPorts)
+	}
 	l := &PortBlockLock{}
 	for n := int(lo) / granule; n <= int(hi)/granule; n++ {
 		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: granuleName(n), Net: "unix"})

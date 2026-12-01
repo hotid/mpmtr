@@ -1431,13 +1431,13 @@ func TestAnycastServerPerRoute(t *testing.T) {
 		if len(r.SPorts) == 0 {
 			t.Fatalf("server row %s under %s has no port", r.Hop.Server, route)
 		}
-		var sent uint32
+		var sent uint64
 		for _, sp := range r.SPorts {
 			f := flowBySport(ep, sp)
 			if f.group == nil || f.group.ID != route {
 				t.Fatalf("server row %s under route %s shows sport %d of another route", r.Hop.Responder, route, sp)
 			}
-			sent += uint32(f.C.Sent)
+			sent += f.C.Sent
 		}
 		if r.Hop.Sent > sent {
 			t.Fatalf("server row %s under %s: %d probes, its ports sent %d", r.Hop.Responder, route, r.Hop.Sent, sent)
@@ -2083,7 +2083,7 @@ func TestSlotsAfterLongPause(t *testing.T) {
 // A port that is DOWN with nothing answering from some TTL on has its loss
 // start there.
 func TestLossStartTTL(t *testing.T) {
-	path := func(hs ...[2]uint32) *Flow { // {replies, timeouts} per TTL
+	path := func(hs ...[2]uint64) *Flow { // {replies, timeouts} per TTL
 		r := &RouteObs{}
 		for _, h := range hs {
 			r.hops = append(r.hops, HopStat{Replies: h[0], Timeouts: h[1], Sent: h[0] + h[1]})
@@ -2097,16 +2097,17 @@ func TestLossStartTTL(t *testing.T) {
 		want TTL
 		tail string
 	}{
-		{"silent hop is not the start", path([2]uint32{50, 0}, [2]uint32{0, 50}, [2]uint32{25, 25}, [2]uint32{24, 26}), 3, "persists downstream"},
-		{"silent hops below confirm nothing", path([2]uint32{50, 0}, [2]uint32{25, 25}, [2]uint32{0, 50}, [2]uint32{0, 50}), 2, "no data from later hops"},
-		{"rate-limited hop is not the start", path([2]uint32{100, 100}, [2]uint32{170, 30}, [2]uint32{168, 32}), 2, "persists downstream"},
-		{"loss gone below", path([2]uint32{25, 25}, [2]uint32{50, 0}), 0, ""},
-		{"only silent hops", path([2]uint32{0, 50}, [2]uint32{0, 50}), 0, ""},
-		{"black hole of a port that is DOWN", down(path([2]uint32{50, 0}, [2]uint32{0, 20}, [2]uint32{0, 20})), 2, "no answer from TTL 2 on"},
-		{"silent router before an answering hop, DOWN", down(path([2]uint32{0, 50}, [2]uint32{50, 0}, [2]uint32{0, 20})), 3, "no answer from TTL 3 on"},
+		{"silent hop is not the start", path([2]uint64{50, 0}, [2]uint64{0, 50}, [2]uint64{25, 25}, [2]uint64{24, 26}), 3, "persists downstream"},
+		{"silent hops below confirm nothing", path([2]uint64{50, 0}, [2]uint64{25, 25}, [2]uint64{0, 50}, [2]uint64{0, 50}), 2, "no data from later hops"},
+		{"rate-limited hop is not the start", path([2]uint64{100, 100}, [2]uint64{170, 30}, [2]uint64{168, 32}), 2, "persists downstream"},
+		{"loss gone below", path([2]uint64{25, 25}, [2]uint64{50, 0}), 0, ""},
+		{"only silent hops", path([2]uint64{0, 50}, [2]uint64{0, 50}), 0, ""},
+		{"black hole of a port that is DOWN", down(path([2]uint64{50, 0}, [2]uint64{0, 20}, [2]uint64{0, 20})), 2, "no answer from TTL 2 on"},
+		{"silent router before an answering hop, DOWN", down(path([2]uint64{0, 50}, [2]uint64{50, 0}, [2]uint64{0, 20})), 3, "no answer from TTL 3 on"},
 	}
+	tl := newTreeLayout(&Endpoint{})
 	for _, tc := range cases {
-		got, sup := lossStartTTL(tc.f)
+		got, sup := lossStartTTL(&tl, tc.f)
 		if got != tc.want || !strings.Contains(sup, tc.tail) {
 			t.Errorf("%s: start %d %q, want %d %q", tc.name, got, sup, tc.want, tc.tail)
 		}
@@ -2141,5 +2142,237 @@ func TestSharedRouterNotStale(t *testing.T) {
 	}
 	if shared == 0 {
 		t.Fatal("no hop was left to another port: the test does not test sharing")
+	}
+}
+
+// A flow whose measurement became invalid is reported as MEASUREMENT_INVALID
+// with its reason, not as an impairment of the measurer: the invalid reason
+// is the subject, and MONITORING_IMPAIRED keeps its own meaning.
+func TestLocalRouteChangeReportsMeasurementInvalid(t *testing.T) {
+	p := linear(3, 5*time.Millisecond)
+	s := newSim(t, simpleCfg(), func(*Flow, Mono) *simPath { return p })
+	rs := &routeSim{simNet: s, src: simSrc}
+	s.c.env = rs
+	s.add(16)
+	s.run(40 * time.Second)
+	before := len(s.events)
+	rs.src = netip.MustParseAddr("192.0.2.77")
+	if n := s.c.RevalidateRoutes(); n != 16 {
+		t.Fatalf("revalidated %d", n)
+	}
+	s.run(3 * time.Second) // events are aggregated for 2 s before they are emitted
+	seen := 0
+	for _, e := range s.events[before:] {
+		if e.Type == EvMonitoringImpaired {
+			t.Fatalf("route change reported as a monitoring impairment: %+v", e)
+		}
+		if e.Type != EvMeasurementInvalid {
+			continue
+		}
+		seen++
+		d, ok := e.Details.(*MonitorDetails)
+		if !ok || d.Reason != InvalidLocalRoute || d.Scope != "flow" {
+			t.Fatalf("details %+v (reason %s scope %s)", e.Details, InvalidLocalRoute, "flow")
+		}
+		if !strings.HasPrefix(e.Endpoint, "sim") || !strings.HasSuffix(e.Key, "/invalid") {
+			t.Fatalf("endpoint %q key %q", e.Endpoint, e.Key)
+		}
+		if len(e.Flows) != 1 || e.Flows[0].Transition != EvMeasurementInvalid {
+			t.Fatalf("flows %+v", e.Flows)
+		}
+	}
+	if seen != 16 {
+		t.Fatalf("%d MEASUREMENT_INVALID events for 16 revalidated flows", seen)
+	}
+}
+
+// A route that keeps changing must not grow the flow indexes, the tuple map
+// or the route-identifier registry for the life of the run: a retired flow
+// leaves them once nothing of it is in flight.
+func TestRouteChangeDoesNotGrowState(t *testing.T) {
+	cfg := simpleCfg()
+	cfg.Discovery = true
+	cfg.Flows = 1
+	cfg.Interval = 100 * time.Millisecond
+	cfg.Timeout = 100 * time.Millisecond
+	path := func(f *Flow, _ Mono) *simPath {
+		b := f.Tmpl.Src.As4()[3] // a different path for every source
+		p := &simPath{rtt: 5 * time.Millisecond}
+		for i := 1; i <= 3; i++ {
+			p.hops = append(p.hops, simHop{addr: netip.AddrFrom4([4]byte{10, b, byte(i), 1}), rtt: time.Duration(i) * time.Millisecond})
+		}
+		return p
+	}
+	s := newSim(t, cfg, path)
+	rs := &routeSim{simNet: s, src: simSrc}
+	s.c.env = rs
+	ep := s.add(1)
+	s.run(10 * time.Second)
+	if n := len(monitored(ep)); n != 1 {
+		t.Fatalf("%d measured flows before the changes", n)
+	}
+	firstID := monitored(ep)[0].ID
+	for i := 1; i <= 1000; i++ {
+		rs.src = netip.AddrFrom4([4]byte{192, 0, 2, byte(i%250 + 2)})
+		if n := s.c.RevalidateRoutes(); n != 1 {
+			t.Fatalf("change %d revalidated %d flows", i, n)
+		}
+		s.run(200 * time.Millisecond)
+		if n := len(s.c.flows); n > 16 {
+			t.Fatalf("change %d: c.flows holds %d flows", i, n)
+		}
+		if n := len(ep.Flows); n > 16 {
+			t.Fatalf("change %d: ep.Flows holds %d flows", i, n)
+		}
+		if n := len(ep.groupIDs); n > 16 {
+			t.Fatalf("change %d: group identifier registry holds %d", i, n)
+		}
+		if n := len(s.c.tuples); n > 16 {
+			t.Fatalf("change %d: tuple map holds %d flows", i, n)
+		}
+	}
+	s.run(2 * time.Second)
+	if n := len(s.c.retiring); n != 0 {
+		t.Fatalf("%d retired flows never reaped", n)
+	}
+	if n := len(ep.Flows); n < 1 || n > 2 {
+		t.Fatalf("ep.Flows after the changes: %d", n)
+	}
+	if n := len(s.c.flows); n > 2 {
+		t.Fatalf("c.flows after the changes: %d", n)
+	}
+	if len(ep.groupIDs) > 2 {
+		t.Fatalf("group identifier registry after the changes: %d", len(ep.groupIDs))
+	}
+	// The surviving flow is a new identity on every port: IDs are never
+	// reused after a retirement.
+	cur := monitored(ep)
+	if len(cur) != 1 || cur[0].ID <= firstID {
+		t.Fatalf("surviving flows %v (first %d)", cur, firstID)
+	}
+	// Nothing the indexes still hold was left dangling: every flow a route
+	// lists is one the endpoint still has.
+	live := map[*Flow]bool{}
+	for _, f := range ep.Flows {
+		live[f] = true
+	}
+	for _, g := range ep.groups {
+		for _, f := range append(append([]*Flow(nil), g.Members...), g.Tentative...) {
+			if !live[f] {
+				t.Fatalf("route %s lists a flow the endpoint no longer has: %s", g.ID, f.Name())
+			}
+		}
+	}
+}
+
+// With --shared-hops the ports of one route spread their hop probes over
+// their routers, so one port's few probes at a router can show loss that
+// persists while the route's pooled row shows it does not (ICMP rate
+// limiting). The tree flags the row; localization must not name the same
+// TTL the start of loss — the two come from one report.
+func TestLossStartAgreesWithTreeRateLimit(t *testing.T) {
+	cfg := simpleCfg()
+	cfg.Flows, cfg.Discovery, cfg.SharedHops = 8, true, true
+	cfg.ResponderPPS = 50
+	s := newSim(t, cfg, func(*Flow, Mono) *simPath { return linear(6, 2*time.Millisecond) })
+	ep := s.add(8)
+	s.run(90 * time.Second)
+	var a *Flow
+	for _, f := range monitored(ep) {
+		if f.group != nil && f.route.distance == 7 {
+			a = f
+			break
+		}
+	}
+	if a == nil {
+		t.Fatalf("no measured flow with a full route of %d monitored", len(monitored(ep)))
+	}
+	ports := 0
+	set := func(f *Flow, ttl TTL, lost, n uint64) {
+		h := f.route.hopIf(ttl)
+		if h == nil {
+			t.Fatalf("%s has no hop %d", f.Name(), ttl)
+		}
+		h.Replies, h.Timeouts, h.Sent = n-lost, lost, n
+	}
+	const k = TTL(3)
+	L := min(a.route.top(), a.route.distance)
+	// One port loses at k and keeps losing below; every other port loses
+	// only at k. Its own numbers then never show a drop, while the pooled
+	// row at k does: the tree flags rate limiting, localization must not
+	// name the same TTL the start of loss.
+	for _, f := range monitored(ep) {
+		if f.route.distance != 7 {
+			continue
+		}
+		ports++
+		if f == a {
+			for ttl := k; ttl <= L; ttl++ {
+				set(f, ttl, 6, 10)
+			}
+			continue
+		}
+		set(f, k, 10, 10)
+		for ttl := k + 1; ttl <= L; ttl++ {
+			set(f, ttl, 3, 10)
+		}
+	}
+	if ports < 2 {
+		t.Fatalf("the route has %d ports, want at least 2", ports)
+	}
+	rows := s.c.buildTree(ep)
+	row := -1
+	for i := range rows {
+		if rows[i].Hop.TTL == k && rows[i].Group == nil {
+			row = i
+		}
+	}
+	if row < 0 || !rows[row].Hop.RateLimit {
+		t.Fatalf("the tree does not flag TTL %d as rate limited: %+v", k, rows)
+	}
+	tl := newTreeLayout(ep)
+	if start, sup := lossStartTTL(&tl, a); start == k {
+		t.Fatalf("localization names TTL %d the start of loss while the tree flags it as rate limited: %q", k, sup)
+	} else if start != k+1 {
+		t.Fatalf("loss start %d, want %d: the pooled loss stops dropping there: %q", start, k+1, sup)
+	}
+}
+
+// Loss the whole route shows, pooled included, still starts where it starts:
+// the pooled rate-limit rule must not swallow a real fault.
+func TestLossStartKeepsRealLoss(t *testing.T) {
+	cfg := simpleCfg()
+	cfg.Flows, cfg.Discovery, cfg.SharedHops = 8, true, true
+	cfg.ResponderPPS = 50
+	s := newSim(t, cfg, func(*Flow, Mono) *simPath { return linear(6, 2*time.Millisecond) })
+	ep := s.add(8)
+	s.run(90 * time.Second)
+	var a *Flow
+	for _, f := range monitored(ep) {
+		if f.group != nil && f.route.distance == 7 {
+			a = f
+			break
+		}
+	}
+	if a == nil {
+		t.Fatal("no measured flow with a full route")
+	}
+	const k = TTL(3)
+	L := min(a.route.top(), a.route.distance)
+	for _, f := range monitored(ep) {
+		if f.route.distance != 7 {
+			continue
+		}
+		for ttl := k; ttl <= L; ttl++ {
+			h := f.route.hopIf(ttl)
+			if h == nil {
+				t.Fatalf("%s has no hop %d", f.Name(), ttl)
+			}
+			h.Replies, h.Timeouts, h.Sent = 4, 6, 10
+		}
+	}
+	tl := newTreeLayout(ep)
+	if _, sup := lossStartTTL(&tl, a); !strings.Contains(sup, "starts at TTL 3") {
+		t.Fatalf("loss that persists on every port is not reported: %q", sup)
 	}
 }

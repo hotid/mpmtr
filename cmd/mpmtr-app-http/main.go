@@ -31,6 +31,26 @@ type options struct {
 
 const usage = `mpmtr-app-http: usage: --app "http [--tls | --plain] [--verify] [--get [URL]] [--host NAME] [--user-agent TEXT]"`
 
+// statusLineMax bounds the status line: 8 KiB is far beyond a real one and
+// keeps a server that never sends a newline from growing the plugin's memory
+// until the deadline.
+const statusLineMax = 8 << 10
+
+var errStatusLineTooLong = errors.New("status line too long")
+
+// readStatusLine reads one line of at most statusLineMax bytes. A line that
+// does not fit fails at once instead of being read to its end.
+func readStatusLine(c io.Reader) (string, error) {
+	line, err := bufio.NewReaderSize(c, statusLineMax).ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return "", errStatusLineTooLong
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(line), nil
+}
+
 // parse reads the plugin's own arguments. --get may be followed by what to
 // ask for: a path ("/index.php"), or a URL with a host ("example.com/x",
 // "https://example.com/x"), whose host is then the name asked for and whose
@@ -132,7 +152,7 @@ func check(c net.Conn, req plugin.Request, o options) plugin.Result {
 	if _, err := fmt.Fprintf(c, "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\n\r\n", method, o.path, hh, o.agent); err != nil {
 		return plugin.Result{Stage: "send", Err: err}
 	}
-	line, err := bufio.NewReader(c).ReadString('\n')
+	line, err := readStatusLine(c)
 	if err != nil {
 		return plugin.Result{Stage: "answer", Err: err}
 	}

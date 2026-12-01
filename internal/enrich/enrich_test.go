@@ -258,6 +258,9 @@ func TestIXMembersUnavailable(t *testing.T) {
 	c.MembersTried = c.MembersTried.Add(-2 * time.Hour)
 	b, _ = json.Marshal(c)
 	os.WriteFile(path, b, 0o644)
+	// The refusal is also remembered in the process: the test simulates the
+	// hour by moving it back too.
+	setIXRefused(ts.URL+"|members", c.MembersTried)
 	mu.Lock()
 	members = true
 	mu.Unlock()
@@ -314,6 +317,26 @@ func TestPublic(t *testing.T) {
 	}
 }
 
+// The PeeringDB "message" goes into warnings on a terminal: its control
+// sequences are dropped and its length is bounded.
+func TestPeeringDBMessageCleaned(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"message":"\u001b[31mRequest was throttled.\u001b]0;x\u0007"}`)
+	}))
+	defer ts.Close()
+	var v struct{}
+	err := pdbGet(newHTTPClient(time.Second), ts.URL, "ix", &v)
+	if err == nil || !strings.Contains(err.Error(), "throttled") {
+		t.Fatalf("err %v", err)
+	}
+	for _, r := range err.Error() {
+		if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+			t.Fatalf("control character %q in %q", r, err)
+		}
+	}
+}
+
 // The nil Enricher (no source enabled) knows nothing and never panics.
 func TestNilEnricher(t *testing.T) {
 	var e *Enricher
@@ -345,5 +368,22 @@ func TestMMDBFiles(t *testing.T) {
 	}
 	if n := e.Note(netip.MustParseAddr("10.1.1.1")); n != "" {
 		t.Fatalf("private address noted %q", n)
+	}
+}
+
+// The per-address tables are bounded: a long run over changing routes
+// forgets the oldest addresses instead of growing without a limit.
+func TestLookupTablesBounded(t *testing.T) {
+	e := &Enricher{info: map[netip.Addr]Info{}, seen: map[netip.Addr]bool{}}
+	first := netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	e.Lookup(first)
+	for i := 0; i < addrCap+100; i++ {
+		e.Lookup(netip.AddrFrom4([4]byte{11, 0, byte(i >> 8), byte(i)}))
+	}
+	if len(e.seen) != addrCap || len(e.info) != addrCap || len(e.order) != addrCap {
+		t.Fatalf("seen %d info %d order %d, want %d", len(e.seen), len(e.info), len(e.order), addrCap)
+	}
+	if e.seen[first] {
+		t.Fatal("the oldest address was remembered")
 	}
 }

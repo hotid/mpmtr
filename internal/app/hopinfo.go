@@ -3,6 +3,7 @@ package app
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os/exec"
@@ -42,16 +43,37 @@ type HopPluginSpec struct {
 // HopNote is what the plugins said about one address.
 type HopNote = report.HopNote
 
-const hopAnswerTimeout = 30 * time.Second
+const (
+	hopAnswerTimeout = 30 * time.Second // how long a written request may stay unanswered
+	hopRetryDelay    = 10 * time.Second // pause before an address that timed out is asked again
+	hopAnswerTries   = 3                // attempts without an answer before the address is left alone
+	hopLateCap       = 4096             // timed-out requests whose late answer is still taken
+)
 
 type hopPlugin struct {
 	label   string
 	cmd     *exec.Cmd
 	out     chan hopMsg
 	wait    map[uint64]netip.Addr // request id → address
+	late    map[uint64]netip.Addr // timed out, but a late answer is still taken
 	next    uint64
 	dead    bool
 	errTail *tail
+	exited  chan struct{} // closed when cmd.Wait has returned
+	mu      sync.Mutex
+	readErr string // why the stdout reader stopped early, if it did
+}
+
+func (p *hopPlugin) setReadErr(s string) {
+	p.mu.Lock()
+	p.readErr = s
+	p.mu.Unlock()
+}
+
+func (p *hopPlugin) readError() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.readErr
 }
 
 // HopInfo runs the hop-information plugins and caches their answers. The
@@ -62,6 +84,8 @@ type HopInfo struct {
 	got     map[netip.Addr]*hopEntry
 	every   time.Duration // > 0: an answer older than this is asked for again
 	pending int
+	timeout time.Duration // how long a written request may stay unanswered
+	retry   time.Duration // pause before an address that timed out is asked again
 	// colW: the widest text seen in each column of each plugin's notes. A
 	// plugin separates the columns of its note with tabs; they are padded
 	// to these widths so that they line up down the screen.
@@ -72,9 +96,11 @@ type HopInfo struct {
 
 // hopEntry is what is known about one address, per plugin (in order).
 type hopEntry struct {
-	notes []HopNote
-	asked []time.Time // when the plugin was last asked
-	busy  []bool      // a request is in flight
+	notes   []HopNote
+	asked   []time.Time // when the plugin was last asked
+	tries   []int       // requests that timed out unanswered
+	retryAt []time.Time // no new request before this time (after a timeout)
+	busy    []bool      // a request is in flight
 }
 
 // FindHopPlugin resolves --hop-info NAME to an executable: a path as given,
@@ -88,7 +114,8 @@ func StartHopInfo(specs []HopPluginSpec, every time.Duration, warn func(string))
 	if len(specs) == 0 {
 		return nil, nil
 	}
-	h := &HopInfo{got: map[netip.Addr]*hopEntry{}, every: every, warn: warn}
+	h := &HopInfo{got: map[netip.Addr]*hopEntry{}, every: every, warn: warn,
+		timeout: hopAnswerTimeout, retry: hopRetryDelay}
 	for i, s := range specs {
 		p, err := h.start(i, s)
 		if err != nil {
@@ -101,7 +128,8 @@ func StartHopInfo(specs []HopPluginSpec, every time.Duration, warn func(string))
 }
 
 func (h *HopInfo) start(idx int, s HopPluginSpec) (*hopPlugin, error) {
-	p := &hopPlugin{out: make(chan hopMsg, 4096), wait: map[uint64]netip.Addr{}, errTail: &tail{max: 20}}
+	p := &hopPlugin{out: make(chan hopMsg, 4096), wait: map[uint64]netip.Addr{}, late: map[uint64]netip.Addr{},
+		errTail: &tail{max: 20}, exited: make(chan struct{})}
 	p.cmd = exec.Command(s.Path, s.Args...)
 	stdin, err := p.cmd.StdinPipe()
 	if err != nil {
@@ -127,12 +155,27 @@ func (h *HopInfo) start(idx int, s HopPluginSpec) (*hopPlugin, error) {
 				lines <- m
 			}
 		}
+		if err := sc.Err(); err != nil {
+			if errors.Is(err, bufio.ErrTooLong) {
+				// The protocol cannot go on: the plugin's next message would
+				// block on a pipe nobody reads. Stop it now and let the
+				// waiter release the requests instead of leaving each to
+				// its 30 s timeout.
+				p.setReadErr("a line on its stdout is longer than 64 KiB")
+				p.cmd.Process.Kill()
+			}
+			// Any other error means the pipe is gone: the process has
+			// exited, and its waiter tells why.
+		}
 	}()
 	select {
 	case m, ok := <-lines:
 		if !ok || m.Type != "hello" {
 			p.cmd.Process.Kill()
 			p.cmd.Wait()
+			if re := p.readError(); re != "" {
+				return nil, fmt.Errorf("plugin %s did not say hello: %s %s", s.Path, re, p.errTail.String())
+			}
 			return nil, fmt.Errorf("plugin %s did not say hello %s", s.Path, p.errTail.String())
 		}
 		p.label = clean(m.Name, 32)
@@ -145,13 +188,17 @@ func (h *HopInfo) start(idx int, s HopPluginSpec) (*hopPlugin, error) {
 		p.label = s.Path
 	}
 	go func() { // writer: a stuck plugin never blocks the screen
+		defer stdin.Close() // EOF is how a well-behaved plugin is told to exit
 		enc := json.NewEncoder(stdin)
 		for m := range p.out {
 			if enc.Encode(m) != nil {
 				return
 			}
+			// The answer timeout starts here, when the request actually
+			// reached the plugin: time it waited in the queue does not
+			// count against the plugin.
+			h.armed(idx, p, m.ID)
 		}
-		stdin.Close()
 	}()
 	go func() {
 		for m := range lines {
@@ -160,6 +207,7 @@ func (h *HopInfo) start(idx int, s HopPluginSpec) (*hopPlugin, error) {
 			}
 		}
 		err := p.cmd.Wait()
+		close(p.exited)
 		h.mu.Lock()
 		was := p.dead
 		p.dead = true
@@ -168,10 +216,47 @@ func (h *HopInfo) start(idx int, s HopPluginSpec) (*hopPlugin, error) {
 		}
 		h.mu.Unlock()
 		if !was && h.warn != nil {
-			h.warn(fmt.Sprintf("hop-info plugin %s stopped: %v %s", p.label, err, p.errTail.String()))
+			why := ""
+			if re := p.readError(); re != "" {
+				why = re + "; "
+			}
+			h.warn(fmt.Sprintf("hop-info plugin %s stopped: %s%v %s", p.label, why, err, p.errTail.String()))
 		}
 	}()
 	return p, nil
+}
+
+// armed starts the answer timeout of a request that has just been written
+// to the plugin. A request that is no longer waited for (answered, timed
+// out, or dropped by a dead plugin) gets no timer.
+func (h *HopInfo) armed(idx int, p *hopPlugin, id uint64) {
+	h.mu.Lock()
+	_, waiting := p.wait[id]
+	h.mu.Unlock()
+	if !waiting {
+		return
+	}
+	time.AfterFunc(h.timeout, func() { h.timedOut(idx, p, id) })
+}
+
+// timedOut ends a request the plugin did not answer in time. The address
+// becomes askable again after a pause (up to hopAnswerTries attempts while
+// there is no refresh interval), and a late answer is still taken: a plugin
+// slower than the timeout keeps its data instead of losing it for good.
+func (h *HopInfo) timedOut(idx int, p *hopPlugin, id uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	addr, waiting := p.wait[id]
+	if !waiting {
+		return // answered just before the timeout fired
+	}
+	e := h.done(idx, p, id)
+	e.tries[idx]++
+	e.retryAt[idx] = time.Now().Add(h.retry)
+	if len(p.late) >= hopLateCap {
+		p.late = map[uint64]netip.Addr{} // bounded: old late requests are forgotten
+	}
+	p.late[id] = addr
 }
 
 // done ends the request id of plugin idx and returns its entry.
@@ -192,8 +277,19 @@ func (h *HopInfo) answer(idx int, p *hopPlugin, m hopMsg) {
 	defer h.mu.Unlock()
 	e := h.done(idx, p, m.ID)
 	if e == nil {
-		return
+		addr, late := p.late[m.ID]
+		if !late {
+			return
+		}
+		delete(p.late, m.ID)
+		e = h.got[addr]
+		if e == nil {
+			return
+		}
+	} else {
+		delete(p.late, m.ID)
 	}
+	e.tries[idx], e.retryAt[idx] = 0, time.Time{}
 	n := HopNote{Name: clean(m.Name, 64), Note: cleanNote(m.Note, 120)}
 	if n == (HopNote{}) && e.notes[idx] != (HopNote{}) {
 		return // a refresh that got nothing: what was known stays on the screen
@@ -262,18 +358,26 @@ func (h *HopInfo) ask(ip netip.Addr) []HopNote {
 	e := h.got[ip]
 	if e == nil {
 		n := len(h.plugins)
-		e = &hopEntry{notes: make([]HopNote, n), asked: make([]time.Time, n), busy: make([]bool, n)}
+		e = &hopEntry{notes: make([]HopNote, n), asked: make([]time.Time, n), tries: make([]int, n),
+			retryAt: make([]time.Time, n), busy: make([]bool, n)}
 		h.got[ip] = e
 	}
 	now := time.Now()
 	for i, p := range h.plugins {
-		if p.dead || e.busy[i] || h.closed {
+		if p.dead || e.busy[i] || h.closed || now.Before(e.retryAt[i]) {
 			continue
 		}
-		if !e.asked[i].IsZero() && (h.every <= 0 || now.Sub(e.asked[i]) < h.every) {
-			continue
+		if !e.asked[i].IsZero() {
+			if h.every > 0 {
+				if now.Sub(e.asked[i]) < h.every {
+					continue
+				}
+			} else if e.tries[i] == 0 || e.tries[i] >= hopAnswerTries {
+				continue // asked once and answered, or every attempt timed out: leave it
+			}
 		}
 		e.asked[i] = now
+		e.retryAt[i] = time.Time{}
 		p.next++
 		id := p.next
 		select {
@@ -281,15 +385,12 @@ func (h *HopInfo) ask(ip netip.Addr) []HopNote {
 			p.wait[id] = ip
 			e.busy[i] = true
 			h.pending++
-			time.AfterFunc(hopAnswerTimeout, func() {
-				h.mu.Lock()
-				h.done(i, p, id)
-				h.mu.Unlock()
-			})
 		default: // the plugin does not read: this address goes without
 		}
 	}
-	return e.notes
+	// A copy: the caller reads it after the mutex is released, and a
+	// plugin's answer may change the entry meanwhile.
+	return append([]HopNote(nil), e.notes...)
 }
 
 // Name is the first name a plugin gave for ip ("" = none, or not yet).
@@ -352,7 +453,9 @@ func (h *HopInfo) idle() bool {
 	return h.pending <= 0
 }
 
-// Close stops the plugins.
+// Close stops the plugins: their stdin is closed, and one that does not
+// exit by itself is killed after a second. It returns only when every
+// plugin process has been waited for, so none is left running behind.
 func (h *HopInfo) Close() {
 	if h == nil {
 		return
@@ -370,8 +473,41 @@ func (h *HopInfo) Close() {
 	h.mu.Unlock()
 	for _, p := range ps {
 		close(p.out) // stdin closes: the plugin exits
-		t := time.AfterFunc(time.Second, func() { p.cmd.Process.Kill() })
-		defer t.Stop()
+	}
+	// Wait for all of them against one deadline, then kill what is left:
+	// plugins are not waited for one after another, and a plugin that
+	// ignores stdin's EOF (or traps the TERM it never gets) cannot outlive
+	// mpmtr.
+	var left []*hopPlugin
+	deadline := time.Now().Add(time.Second)
+	for _, p := range ps {
+		if !waitExit(p, deadline) {
+			p.cmd.Process.Kill()
+			left = append(left, p)
+		}
+	}
+	deadline = time.Now().Add(time.Second)
+	for _, p := range left {
+		waitExit(p, deadline)
+	}
+}
+
+// waitExit waits for the plugin's Wait to return, at most until deadline.
+func waitExit(p *hopPlugin, deadline time.Time) bool {
+	d := time.Until(deadline)
+	if d <= 0 {
+		select {
+		case <-p.exited:
+			return true
+		default:
+			return false
+		}
+	}
+	select {
+	case <-p.exited:
+		return true
+	case <-time.After(d):
+		return false
 	}
 }
 

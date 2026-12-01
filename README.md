@@ -253,8 +253,8 @@ TTL   HOST                                      Loss%  Snt    Last     Med     P
   metrics.
 * **Hop annotations** (off by default) name the hop's network at the end of
   FLAGS, where it changes along the route.
-  * **`--asn`** — the origin AS (`AS15169 GOOGLE`, Team Cymru bulk whois;
-    only public addresses are sent).
+  * **`--asn`** — the origin AS (`AS15169 GOOGLE`, Team Cymru bulk whois
+    over unencrypted TCP 43; only public addresses are sent).
   * **`--ix`** — an Internet exchange LAN and the IX member whose router
     has the address (`IX:LINX LON1 member AS15169 Google LLC`; PeeringDB
     prefixes and member addresses, cached for a day in `~/.cache/mpmtr`).
@@ -287,7 +287,10 @@ TTL   HOST                                      Loss%  Snt    Last     Med     P
   * **`Ctrl-L`** — redraws the whole screen (after another program wrote
     over it).
   * **`?`** — help.
-  * **`q`**, **`Ctrl-C`**, `SIGTERM` — quit; the terminal is restored.
+  * **`q`**, **`Ctrl-C`**, `SIGTERM`, `SIGHUP`, `SIGQUIT`, end of input —
+    quit; the terminal is restored. When stdin is redirected, its end does
+    not quit: the screen keeps updating with an `input closed: Ctrl-C quits`
+    plate.
 
   When stdout is not a terminal, plain-text summaries without ANSI codes are
   printed every 10 s.
@@ -348,11 +351,18 @@ list: 0 when discovery ran to its own stop rule, 3 when it was cut short
 `--events -` cannot be combined with `-r` or `--discover`: both write to
 standard output. Give `--events` a file there.
 
+The events file is created with mode 0600, and a symbolic link is refused
+(the file is often written by a root-run mpmtr). mpmtr appends to it and
+never truncates or rotates it: rotate it yourself. Events are queued and
+written off the measurement path: if the file or the reader of standard
+output cannot keep up, events are dropped and counted, not waited for. A
+failed write or dropped events are reported, and the run ends with status 4.
+
 **Events**:
 `FLOW_DOWN`, `FLOW_RECOVERED`, `FLOW_LOSS`, `FLOW_LOSS_CLEARED`,
 `PATHGROUP_DOWN`, `PATHGROUP_LOSS`, `PATHGROUP_RECOVERED`,
 `ENDPOINT_DOWN`, `ENDPOINT_LOSS`, `ENDPOINT_RECOVERED`,
-`PARTIAL_PATH_FAILURE`, `ROUTE_CHANGED`,
+`PARTIAL_PATH_FAILURE`, `ROUTE_CHANGED`, `MEASUREMENT_INVALID`,
 `RTT_DEGRADATION`, `RTT_RECOVERED`,
 `MONITORING_IMPAIRED`, `MONITORING_RECOVERED`,
 `LOCALIZATION_RESULT`.
@@ -392,8 +402,10 @@ standard output. Give `--events` a file there.
   mpmtr --hop-info "snmp snmp.conf" example.com:443
   ```
 
-Both are described in [docs/PLUGINS.md](docs/PLUGINS.md); writing one of your
-own in [docs/WRITING_PLUGINS.md](docs/WRITING_PLUGINS.md).
+Plugins run as child processes with mpmtr's privileges (root under sudo):
+use only programs you trust. Both are described in
+[docs/PLUGINS.md](docs/PLUGINS.md); writing one of your own in
+[docs/WRITING_PLUGINS.md](docs/WRITING_PLUGINS.md).
 
 ## Documentation
 
@@ -437,6 +449,10 @@ own in [docs/WRITING_PLUGINS.md](docs/WRITING_PLUGINS.md).
   both directions is not affected: no repeats arrive.
 * Bound-only port reservation protects against autobind and other binds, not
   against a privileged process that sends raw packets with the same ports.
+* Lookups send hop addresses out: `--dns` asks the system resolver for the
+  hops' names, `--asn` sends the public hop addresses to Team Cymru in clear
+  text (TCP 43). Both are off by default; private, shared and reserved
+  addresses are never sent to whois.
 * `--ix` depends on PeeringDB, which throttles anonymous clients: several
   first downloads in a short time (several hosts behind one address, a
   cleared cache) can be refused for up to an hour. Until then IX hops are not

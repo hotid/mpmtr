@@ -23,6 +23,7 @@ import (
 
 	"github.com/hotid/mpmtr/internal/wire"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"github.com/hotid/mpmtr/internal/app"
@@ -31,6 +32,25 @@ import (
 	"github.com/hotid/mpmtr/internal/sys"
 	"github.com/hotid/mpmtr/internal/ui"
 )
+
+// writeDebugFile writes a debug dump (MPMTR_DEBUG_ANYCAST) the way mpmtr
+// writes its own files: mode 0600, and never through a symbolic link that
+// another local user may have planted in a shared directory — the dump
+// holds the addresses of the measured hosts.
+func writeDebugFile(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return fmt.Errorf("%s is a symbolic link: refusing to write through it", path)
+		}
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
 
 // Version of mpmtr, set at build time (make sets it from git describe):
 // -ldflags "-X github.com/hotid/mpmtr/internal/cli.Version=v1.2.3".
@@ -260,6 +280,9 @@ func parseRange(s string) ([]wire.Port, error) {
 	if err1 != nil || err2 != nil || a == 0 || a > b {
 		return nil, fmt.Errorf("--sport-range %q: invalid", s)
 	}
+	if int(b)-int(a)+1 > sys.MaxBlockPorts {
+		return nil, fmt.Errorf("--sport-range %q: at most %d source ports", s, sys.MaxBlockPorts)
+	}
 	var out []wire.Port
 	for p := a; p <= b; p++ {
 		out = append(out, wire.Port(p))
@@ -280,6 +303,9 @@ func parseList(s string) ([]wire.Port, error) {
 		}
 		seen[wire.Port(p)] = true
 		out = append(out, wire.Port(p))
+		if len(out) > sys.MaxBlockPorts {
+			return nil, fmt.Errorf("--src-ports: at most %d ports", sys.MaxBlockPorts)
+		}
 	}
 	return out, nil
 }
@@ -331,13 +357,28 @@ func Build(f *flags, targets []string, stdout, stderr io.Writer) (*app.Options, 
 	if f.maxTTL < 1 || f.maxTTL > 255 {
 		return nil, errors.New("--max-ttl must be 1..255")
 	}
-	for _, v := range []float64{f.pps, f.endpointPPS, f.responderPPS} {
-		if !(v > 0) || math.IsInf(v, 0) { // also rejects NaN
+	// maxPPS is the highest rate any of --pps, --endpoint-pps and
+	// --responder-pps accepts: 100000 probes a second is a hundred times
+	// the default, already beyond what a host can put on a wire from one
+	// raw-socket prober. It also keeps the burst (a hundredth of the rate)
+	// and the derived MaxInflight at sane sizes.
+	const maxPPS = 100000
+	for _, r := range []struct {
+		name string
+		v    float64
+	}{{"--pps", f.pps}, {"--endpoint-pps", f.endpointPPS}, {"--responder-pps", f.responderPPS}} {
+		if !(r.v > 0) || math.IsInf(r.v, 0) { // also rejects NaN
 			return nil, errors.New("--pps, --endpoint-pps and --responder-pps must be > 0")
+		}
+		if r.v > maxPPS {
+			return nil, fmt.Errorf("%s: at most %d", r.name, maxPPS)
 		}
 	}
 	if f.maxInflight < 0 {
 		return nil, errors.New("--max-inflight must be >= 0")
+	}
+	if f.maxInflight > core.MaxInflightCap {
+		return nil, fmt.Errorf("--max-inflight: at most %d", core.MaxInflightCap)
 	}
 	if f.tos < 0 || f.tos > 255 {
 		return nil, errors.New("--tos must be 0..255")
@@ -372,6 +413,11 @@ func Build(f *flags, targets []string, stdout, stderr io.Writer) (*app.Options, 
 		lo, hi := ports[0], ports[0]
 		for _, p := range ports {
 			lo, hi = min(lo, p), max(hi, p)
+		}
+		// The block lock holds every granule between the lowest and the
+		// highest port, however few ports the list names.
+		if int(hi)-int(lo)+1 > sys.MaxBlockPorts {
+			return nil, fmt.Errorf("--src-ports: %d-%d spans more than %d ports; the block lock holds every port between the lowest and the highest", lo, hi, sys.MaxBlockPorts)
 		}
 		if lock, err = sys.LockPortBlock(lo, hi); err != nil {
 			return nil, err
@@ -633,7 +679,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	for _, w := range o.Warnings {
 		fmt.Fprintln(stderr, "mpmtr:", w)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// SIGHUP and SIGQUIT stop the run like SIGINT and SIGTERM: with the
+	// screen (or a report) running, a closed terminal must not leave it in
+	// raw mode on the alternate screen. SIGQUIT no longer prints the
+	// goroutine stacks it prints by default; the terminal matters more.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	switch {
 	case o.Report || o.Discover:
@@ -674,7 +724,9 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 	finish := func(c *core.Core) {
 		if p := os.Getenv("MPMTR_DEBUG_ANYCAST"); p != "" {
 			if b, err := json.Marshal(c.AnycastAnswers(0)); err == nil {
-				os.WriteFile(p, b, 0o644)
+				if err := writeDebugFile(p, b); err != nil {
+					fmt.Fprintln(o.Stderr, "mpmtr: MPMTR_DEBUG_ANYCAST:", err)
+				}
 			}
 		}
 		c.StopDiscovery()
@@ -690,6 +742,7 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 		}
 	}
 	finish(rt.C) // core goroutine has stopped; safe to call directly
+	evErr := rt.CloseEvents()
 	if timedOut {
 		inc = append(inc, "report-timeout reached")
 	}
@@ -699,6 +752,10 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 	if err := rt.Err(); err != nil {
 		inc = append(inc, err.Error())
 		fmt.Fprintln(o.Stderr, "mpmtr:", err)
+	}
+	if evErr != nil {
+		inc = append(inc, evErr.Error())
+		fmt.Fprintln(o.Stderr, "mpmtr:", evErr)
 	}
 	if p := rt.Plugin(); p != nil {
 		if err := p.Dead(); err != nil {
@@ -721,6 +778,9 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 	}
 	if rt.Err() != nil {
 		code = ExitError
+	}
+	if evErr != nil {
+		code = ExitError // the events output is part of the result
 	}
 	settleNames(rt, o, snap)
 	if o.JSON {
@@ -798,15 +858,41 @@ func exitCode(s *core.Snapshot, incomplete bool) int {
 	return ExitOK
 }
 
+// loopPanic is what a panic on the measuring-loop goroutine left behind.
+type loopPanic struct {
+	value any
+	stack []byte
+}
+
+// guardLoop runs the measuring loop on its own goroutine. A panic there
+// would take the process down from the core goroutine — the most likely
+// place for one, and past the deferred terminal restore of ui.Run — so it
+// is caught here instead: cancel stops the screen and the other goroutines,
+// and wait returns the panic once the loop is gone. The caller then restores
+// the terminal (ui.Run returns on ctx), closes the runtime and reports the
+// panic; the process still ends with a failure.
+func guardLoop(run, cancel func()) (wait func() *loopPanic) {
+	ch := make(chan *loopPanic, 1)
+	go func() {
+		var p *loopPanic
+		defer func() {
+			if r := recover(); r != nil {
+				p = &loopPanic{value: r, stack: debug.Stack()}
+			}
+			cancel()
+			ch <- p
+		}()
+		run()
+	}()
+	return func() *loopPanic { return <-ch }
+}
+
 func runLive(ctx context.Context, rt *app.Runtime, o *app.Options) int {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan struct{})
-	go func() {
+	waitLoop := guardLoop(func() {
 		rt.Loop(ctx, func(c *core.Core) bool { return o.Count > 0 && c.ReportDone() })
-		cancel()
-		close(done)
-	}()
+	}, cancel)
 	tty := term.IsTerminal(int(os.Stdout.Fd())) && !o.EventsStdout
 	switch {
 	case tty:
@@ -824,20 +910,34 @@ func runLive(ctx context.Context, rt *app.Runtime, o *app.Options) int {
 				break loop
 			case <-t.C:
 				var s *core.Snapshot
-				rt.Do(func(c *core.Core) { s = c.Snapshot(core.SnapOpts{Tree: true, Only: core.AllEndpoints}) })
+				if err := rt.Do(func(c *core.Core) { s = c.Snapshot(core.SnapOpts{Tree: true, Only: core.AllEndpoints}) }); err != nil {
+					break loop // the measuring loop has stopped
+				}
 				report.Text(o.Stdout, s, rt.Names, "---- "+s.Time.Format(time.RFC3339))
 			}
 		}
 	}
 	cancel()
-	<-done
+	if p := waitLoop(); p != nil {
+		// The core goroutine panicked and is gone; the terminal is already
+		// restored (ui.Run returned on ctx). Put the capture, the plugins
+		// and the event writer down, then report the panic: the run fails
+		// with its stack instead of dying before the restore.
+		rt.Close()
+		fmt.Fprintf(o.Stderr, "mpmtr: panic in the measuring loop: %v\n%s", p.value, p.stack)
+		return ExitError
+	}
 	if err := rt.Err(); err != nil {
+		if evErr := rt.CloseEvents(); evErr != nil {
+			fmt.Fprintln(o.Stderr, "mpmtr:", evErr)
+		}
 		fmt.Fprintln(o.Stderr, "mpmtr:", err)
 		return ExitError
 	}
 	if o.Count > 0 {
 		rt.C.EvaluateNow()
 		s := rt.C.Snapshot(core.SnapOpts{Tree: true, Only: core.AllEndpoints})
+		evErr := rt.CloseEvents()
 		d, t := rt.C.ReportProgress()
 		incomplete := d < t
 		hdr := "mpmtr final"
@@ -851,11 +951,24 @@ func runLive(ctx context.Context, rt *app.Runtime, o *app.Options) int {
 				hdr += fmt.Sprintf("\nINCOMPLETE: application check plugin %s stopped: %v", p.Name, err)
 			}
 		}
+		if evErr != nil {
+			incomplete = true
+			hdr += fmt.Sprintf("\nINCOMPLETE: %v", evErr)
+		}
 		if !o.EventsStdout {
 			settleNames(rt, o, s)
 			report.Text(o.Stdout, s, rt.Names, hdr)
 		}
-		return exitCode(s, incomplete)
+		code := exitCode(s, incomplete)
+		if evErr != nil {
+			fmt.Fprintln(o.Stderr, "mpmtr:", evErr)
+			code = ExitError
+		}
+		return code
+	}
+	if evErr := rt.CloseEvents(); evErr != nil {
+		fmt.Fprintln(o.Stderr, "mpmtr:", evErr)
+		return ExitError
 	}
 	return ExitOK
 }

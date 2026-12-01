@@ -42,6 +42,7 @@ func (c *Core) startApp(f *Flow) {
 	f.C.AppSent++
 	c.apps[p.id] = p
 	c.inflight++
+	f.pending++
 	c.push(event{at: p.deadMono, kind: evDeadline, p: p, gen: p.id})
 	c.tr.(AppChecker).AppCheck(f, p.id, c.cfg.AppTimeout)
 }

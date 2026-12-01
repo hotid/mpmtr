@@ -99,7 +99,8 @@ The request could not be written (the server reset the connection).
 
 failed, stage **answer**  
 No line came before the timeout, the server closed the connection
-without one, or the line is not an HTTP status line.
+without one, the line is not an HTTP status line, or it is longer than 8
+KiB (such a line is refused at once, not read to its end).
 
 The checks are counted apart from the TCP probes: a failed one is shown
 as <b>app-failed:</b><i>N</i><b>/</b><i>M</i> in the flags and as

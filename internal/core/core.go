@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/hotid/mpmtr/internal/stats"
@@ -205,11 +206,13 @@ type Core struct {
 	now   Mono
 	nowRT Wall
 
-	focus  *Flow // the port traced in full every interval (nil: none)
-	eps    []*Endpoint
-	flows  []*Flow
-	tuples map[tupleKey]*Flow
-	bySeq  map[uint32]*Probe
+	focus    *Flow // the port traced in full every interval (nil: none)
+	eps      []*Endpoint
+	flows    []*Flow
+	nextFlow FlowID  // IDs are never reused: a new flow is not an old one
+	retiring []*Flow // retired flows waiting for their last probe to finalize
+	tuples   map[tupleKey]*Flow
+	bySeq    map[uint32]*Probe
 
 	heap   evHeap
 	ready  [numClasses]fifo
@@ -280,9 +283,10 @@ type Endpoint struct {
 	Addr   netip.Addr
 	Port   wire.Port
 
-	Flows  []*Flow
-	byPort map[wire.Port]*Flow
-	ports  []wire.Port
+	Flows   []*Flow
+	byPort  map[wire.Port]*Flow
+	ports   []wire.Port
+	nextNum int // last flow ordinal of the endpoint: names are never reused
 
 	bucket    stats.TokenBucket // all probes of the endpoint (E2E checks this)
 	hopBucket stats.TokenBucket // hop share: endpoint limit minus E2E demand
@@ -402,7 +406,9 @@ func (c *Core) newFlow(ep *Endpoint, sport wire.Port) (*Flow, error) {
 		}
 		return nil, fmt.Errorf("%w: %w", errPortConflict, err)
 	}
-	f := &Flow{ID: FlowID(len(c.flows)), Num: len(ep.Flows) + 1, EP: ep, IfIndex: rt.IfIndex, Gateway: rt.Gateway}
+	f := &Flow{ID: c.nextFlow, Num: ep.nextNum + 1, EP: ep, IfIndex: rt.IfIndex, Gateway: rt.Gateway}
+	c.nextFlow++
+	ep.nextNum++
 	f.Tmpl = wire.FlowTemplate{Src: rt.Src, Dst: ep.Addr, SPort: sport, DPort: ep.Port,
 		TOS: c.cfg.TOS, FlowLabel: c.cfg.FlowLabel, MSS: rt.MSS}
 	if f.Tmpl.MSS == 0 {
@@ -487,6 +493,54 @@ func (c *Core) deactivate(f *Flow) {
 	// no more E2E probes come on this port.
 	c.enqueue(f)
 	f.EP.retired++
+	c.retiring = append(c.retiring, f)
+}
+
+// reapRetired drops retired flows from the endpoint and core indexes once
+// nothing of theirs is in flight or scheduled: a route change must not
+// grow the flow slices (or the route-identifier registry) for the life of
+// the run. The Flow object itself stays valid for its last pending events.
+func (c *Core) reapRetired() {
+	if len(c.retiring) == 0 {
+		return
+	}
+	drop := make(map[*Flow]bool, len(c.retiring))
+	keep := c.retiring[:0]
+	for _, f := range c.retiring {
+		if f.pending > 0 || f.active != nil || f.burst > 0 || f.inQueue || f.retryAt != 0 ||
+			f.sw != nil || f.census || f.appWant {
+			keep = append(keep, f)
+			continue
+		}
+		drop[f] = true
+	}
+	c.retiring = keep
+	if len(drop) == 0 {
+		return
+	}
+	c.flows = slices.DeleteFunc(c.flows, func(f *Flow) bool { return drop[f] })
+	for _, ep := range c.eps {
+		ep.Flows = slices.DeleteFunc(ep.Flows, func(f *Flow) bool { return drop[f] })
+		for _, g := range ep.groups {
+			g.Members = slices.DeleteFunc(g.Members, func(f *Flow) bool { return drop[f] })
+			g.Tentative = slices.DeleteFunc(g.Tentative, func(f *Flow) bool { return drop[f] })
+		}
+		ep.groups = slices.DeleteFunc(ep.groups, func(g *Group) bool {
+			return len(g.Members) == 0 && len(g.Tentative) == 0
+		})
+	}
+	for f := range drop {
+		if c.tuples[f.key] == f {
+			delete(c.tuples, f.key)
+		}
+		if f.EP.byPort[f.SPort()] == f {
+			delete(f.EP.byPort, f.SPort())
+		}
+		delete(f.EP.disc.extraSweeps, f.ID)
+		if c.focus == f {
+			c.focus = nil
+		}
+	}
 }
 
 // slotTime returns the deterministic E2E slot time k of flow f, with a
@@ -537,6 +591,7 @@ func (c *Core) Advance() Mono {
 	next := c.runReady()
 	c.maybeEval()
 	c.ev.flush(false)
+	c.reapRetired()
 	if c.heap.Len() > 0 && (next == 0 || c.heap[0].at < next) {
 		next = c.heap[0].at
 	}
@@ -748,6 +803,7 @@ func (c *Core) sendProbe(f *Flow, class Class, ttl TTL, timeout Mono, burst bool
 	}
 	c.bySeq[p.seq] = p
 	c.inflight++
+	f.pending++
 	c.push(event{at: p.deadMono, kind: evDeadline, p: p, gen: p.id})
 }
 
@@ -854,6 +910,9 @@ func (c *Core) finalize(p *Probe) {
 		p.flow.C.RstMissing++
 	}
 	delete(c.bySeq, p.seq)
+	if p.flow.pending > 0 {
+		p.flow.pending--
+	}
 	if p.txSeen && !p.txIfOK {
 		p.flow.C.EgressMismatch++
 	}
@@ -919,8 +978,8 @@ func (c *Core) runReady() Mono {
 				if c.inflight >= c.cfg.MaxInflight {
 					return c.now + Mono(inflightPoll)
 				}
-				if c.global.Tokens(int64(c.now)) < c.global.Burst/2+1 && !c.reserve.Available(int64(c.now)) {
-					setWake(Mono(min(c.global.NextAt(int64(c.now)), c.reserve.NextAt(int64(c.now)))))
+				if c.global.Tokens(int64(c.now)) < c.hopGlobalLevel() && !c.reserve.Available(int64(c.now)) {
+					setWake(Mono(min(c.global.NextAtLevel(int64(c.now), c.hopGlobalLevel()), c.reserve.NextAt(int64(c.now)))))
 					return wake
 				}
 				f := q.pop()
@@ -950,11 +1009,17 @@ func (c *Core) runReady() Mono {
 	return wake
 }
 
+// hopGlobalLevel is the global-bucket occupancy at which hop probes may draw
+// from it: half the burst, plus one token, so that E2E keeps its headroom.
+// runReady blocks hop work below it and takeHopToken requires it, so both
+// must use this one value.
+func (c *Core) hopGlobalLevel() float64 { return c.global.Burst/2 + 1 }
+
 // takeHopToken draws hop probes from the global bucket only while it keeps
 // headroom for E2E, otherwise from the hop reserve (so hop classes neither
 // starve nor take E2E's tokens).
 func (c *Core) takeHopToken() bool {
-	if c.global.Tokens(int64(c.now)) >= c.global.Burst/2+1 && c.global.Take(int64(c.now)) {
+	if c.global.Tokens(int64(c.now)) >= c.hopGlobalLevel() && c.global.Take(int64(c.now)) {
 		return true
 	}
 	return c.reserve.Take(int64(c.now))
@@ -963,10 +1028,15 @@ func (c *Core) takeHopToken() bool {
 type rateMeter struct {
 	sec   [8]uint32
 	stamp [8]int64
+	start int64 // first second the meter saw; rate() divides by the seconds it has, not the nominal 5
+	begun bool
 }
 
 func (r *rateMeter) add(now Mono) {
 	s := int64(now / Mono(time.Second))
+	if !r.begun {
+		r.begun, r.start = true, s
+	}
 	i := s % 8
 	if r.stamp[i] != s {
 		r.stamp[i], r.sec[i] = s, 0
@@ -974,17 +1044,19 @@ func (r *rateMeter) add(now Mono) {
 	r.sec[i]++
 }
 
-// rate returns the average per-second rate over the last complete seconds.
+// rate returns the average per-second rate over the complete seconds since
+// the meter started (at most the last five). A second the meter has not
+// seen yet is not counted: at startup the divisor is the age of the meter,
+// not five.
 func (r *rateMeter) rate(now Mono) float64 {
+	if !r.begun {
+		return 0
+	}
 	s := int64(now / Mono(time.Second))
 	var n, k float64
-	for d := int64(1); d <= 5; d++ {
-		i := (s - d) % 8
-		if i < 0 {
-			continue
-		}
+	for t := s - 1; t >= r.start && s-t <= 5; t-- {
 		k++
-		if r.stamp[i] == s-d {
+		if i := t % 8; r.stamp[i] == t { // i >= 0: t >= start >= 0
 			n += float64(r.sec[i])
 		}
 	}

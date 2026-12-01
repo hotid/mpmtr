@@ -122,7 +122,7 @@ func (t appTransport) AppCheck(f *core.Flow, id uint64, timeout time.Duration) {
 			fmt.Fprintf(os.Stderr, "app %s sport %d %s connected=%v rtt=%v ok=%v stage=%s err=%s took=%v\n",
 				time.Now().Format("15:04:05.000"), sport, server, r.Outcome.Connected(), r.ConnectRTT.Round(time.Millisecond), r.Outcome == core.AppPassed, r.Stage, r.Err, r.AppTime.Round(time.Millisecond))
 		}
-		t.rt.Do(func(c *core.Core) { c.OnAppResult(id, r) })
+		_ = t.rt.Do(func(c *core.Core) { c.OnAppResult(id, r) }) // a stopped run has no use for it
 	}()
 }
 
@@ -164,9 +164,17 @@ type msg struct {
 	dropFrom, dropTo int64
 }
 
+// appQueuePackets bounds the capture queue by volume, not only by the
+// channel's message count: one message carries a whole ring block (over a
+// thousand packets), and the capture filter passes every ICMP error and the
+// host's outgoing SYNs, so a lagging core could otherwise queue gigabytes
+// of wire.Packet values. It is ~14 MiB.
+const appQueuePackets = 1 << 16
+
 type sink struct {
 	ch        chan msg
 	pool      sync.Pool
+	queued    atomic.Int64 // packets in ch, queued but not yet handled
 	userDrops atomic.Uint64
 	userFrom  atomic.Int64 // realtime of the first unreported userspace drop
 	kernDrops uint64
@@ -174,7 +182,28 @@ type sink struct {
 	dropTo    int64
 }
 
+// drop counts a batch of packets as capture loss: never as network loss.
+func (s *sink) drop(n int, first int64) {
+	if s.userDrops.Add(uint64(n)) == uint64(n) {
+		s.userFrom.Store(first)
+	}
+}
+
 func (s *sink) Packets(b []wire.Packet) {
+	if len(b) == 0 {
+		return
+	}
+	n := int64(len(b))
+	for {
+		q := s.queued.Load()
+		if q+n > appQueuePackets {
+			s.drop(len(b), b[0].TS)
+			return
+		}
+		if s.queued.CompareAndSwap(q, q+n) {
+			break
+		}
+	}
 	var buf []wire.Packet
 	if v := s.pool.Get(); v != nil {
 		buf = v.([]wire.Packet)[:0]
@@ -183,10 +212,9 @@ func (s *sink) Packets(b []wire.Packet) {
 	select {
 	case s.ch <- msg{pkts: buf}:
 	default:
-		// Core is behind: count as capture loss (never as network loss).
-		if s.userDrops.Add(uint64(len(b))) == uint64(len(b)) {
-			s.userFrom.Store(b[0].TS)
-		}
+		s.queued.Add(-n)
+		s.drop(len(b), b[0].TS)
+		s.pool.Put(buf[:0]) //nolint:staticcheck // slice reuse
 	}
 }
 
@@ -217,22 +245,26 @@ func (s *sink) Watermark(rt int64, drops uint64, dropFrom, dropTo int64) {
 
 // Runtime is the running measurement.
 type Runtime struct {
-	o       *Options
-	C       *core.Core
-	snd     *sys.Sender
-	cap     *sys.Capture
-	rtr     *sys.Router
-	res     *sys.Reserver
-	sink    *sink
-	reqs    chan func(*core.Core)
-	routeCh chan struct{}
-	stopW   func()
-	evw     *eventWriter
-	Names   *Resolver
-	start   time.Time
-	plugin  *Plugin
-	failed  chan error
-	err     error
+	o        *Options
+	C        *core.Core
+	snd      *sys.Sender
+	cap      *sys.Capture
+	rtr      *sys.Router
+	res      *sys.Reserver
+	sink     *sink
+	reqs     chan func(*core.Core)
+	stopped  chan struct{} // closed once the core goroutine is gone
+	stopOnce sync.Once     // closes it once
+	routeCh  chan struct{}
+	stopW    func()
+	evw      *eventWriter
+	Names    *Resolver
+	start    time.Time
+	plugin   *Plugin
+	failed   chan error
+	err      error
+	wmu      sync.Mutex
+	warns    []string // runtime warnings (the events writer)
 }
 
 // Err is the error that stopped the measurement (the capture died), or nil.
@@ -241,6 +273,33 @@ func (rt *Runtime) Err() error { return rt.err }
 
 // Plugin is the running application-check plugin (nil without --app).
 func (rt *Runtime) Plugin() *Plugin { return rt.plugin }
+
+// applyRingEnv applies the capture ring knobs MPMTR_RING_BLOCK_SIZE and
+// MPMTR_RING_BLOCKS (used by the capture-drop integration test; not part of
+// the documented CLI). A value that is not a positive decimal number is an
+// error: a silently ignored one would make the run measure something other
+// than what its operator asked for. The ring's own geometry is checked by
+// sys.NewCapture.
+func applyRingEnv(co *sys.CaptureOpts) error {
+	for _, e := range []struct {
+		name string
+		dst  *int
+	}{
+		{"MPMTR_RING_BLOCK_SIZE", &co.BlockSize},
+		{"MPMTR_RING_BLOCKS", &co.BlockNr},
+	} {
+		v, ok := os.LookupEnv(e.name)
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("%s=%q: want a positive decimal number", e.name, v)
+		}
+		*e.dst = n
+	}
+	return nil
+}
 
 // Start opens sockets, reserves ports, creates flows and starts capture.
 func Start(o *Options) (*Runtime, error) {
@@ -253,7 +312,8 @@ func Start(o *Options) (*Runtime, error) {
 			v6 = true
 		}
 	}
-	rt := &Runtime{o: o, reqs: make(chan func(*core.Core), 16), routeCh: make(chan struct{}, 1), start: time.Now()}
+	rt := &Runtime{o: o, reqs: make(chan func(*core.Core), 16), stopped: make(chan struct{}),
+		routeCh: make(chan struct{}, 1), start: time.Now()}
 	// The raw sockets first: without the privilege nothing else is started
 	// (no plugin, no download), and the user is told what is missing.
 	var err error
@@ -283,13 +343,9 @@ func Start(o *Options) (*Runtime, error) {
 		lo, hi = min(lo, p), max(hi, p)
 	}
 	co := sys.CaptureOpts{Ifindex: o.Ifindex, PortLo: lo, PortHi: hi}
-	// Debug/test knobs for the capture ring (used by the capture-drop
-	// integration test); not part of the documented CLI.
-	if v, err := strconv.Atoi(os.Getenv("MPMTR_RING_BLOCK_SIZE")); err == nil && v > 0 {
-		co.BlockSize = v
-	}
-	if v, err := strconv.Atoi(os.Getenv("MPMTR_RING_BLOCKS")); err == nil && v > 0 {
-		co.BlockNr = v
+	if err := applyRingEnv(&co); err != nil {
+		rt.snd.Close()
+		return nil, err
 	}
 	if rt.cap, err = sys.NewCapture(co); err != nil {
 		rt.snd.Close()
@@ -318,7 +374,7 @@ func Start(o *Options) (*Runtime, error) {
 	}
 	rt.C = core.New(o.Core, tr, env{rt.rtr, rt.res}, clock{rt.start})
 	if o.EventsPath != "" || o.EventsStdout {
-		if rt.evw, err = newEventWriter(o.EventsPath, o.EventsStdout, o.Stdout); err != nil {
+		if rt.evw, err = newEventWriter(o.EventsPath, o.EventsStdout, o.Stdout, rt.addWarning); err != nil {
 			rt.Close()
 			return nil, err
 		}
@@ -337,7 +393,7 @@ func Start(o *Options) (*Runtime, error) {
 	if n := rt.C.Metrics().RouteErrors; n > 0 {
 		o.Warnings = append(o.Warnings, fmt.Sprintf("%d flows skipped: route lookup failed", n))
 	}
-	rt.sink = &sink{ch: make(chan msg, 4096)}
+	rt.sink = &sink{ch: make(chan msg, 4096)} // volume bound: appQueuePackets
 	if debugPkt {
 		rt.cap.Debug = func(s string) { fmt.Fprintln(os.Stderr, s) }
 	}
@@ -410,22 +466,62 @@ func (rt *Runtime) localMultipath() []string {
 	return w
 }
 
-// Warnings returns startup warnings and notes.
+// Warnings returns startup warnings, runtime warnings (the events writer)
+// and notes.
 func (rt *Runtime) Warnings() []string {
-	return append(append([]string(nil), rt.o.Warnings...), rt.Names.Warnings()...)
+	rt.wmu.Lock()
+	runtime := append([]string(nil), rt.warns...)
+	rt.wmu.Unlock()
+	return append(append(append([]string(nil), rt.o.Warnings...), runtime...), rt.Names.Warnings()...)
 }
 
-// Do runs fn on the core goroutine and waits for it.
-func (rt *Runtime) Do(fn func(*core.Core)) {
+// addWarning records a warning found while the measurement runs; the UI
+// and the reports show it.
+func (rt *Runtime) addWarning(s string) {
+	rt.wmu.Lock()
+	rt.warns = append(rt.warns, s)
+	rt.wmu.Unlock()
+}
+
+// ErrStopped says the core goroutine is gone: a request given to Do now
+// cannot run.
+var ErrStopped = errors.New("the measurement has stopped")
+
+// Do runs fn on the core goroutine and waits for it. It returns ErrStopped
+// when Loop has returned: the request is then not run and Do does not wait
+// for an answer that will never come.
+func (rt *Runtime) Do(fn func(*core.Core)) error {
 	done := make(chan struct{})
-	rt.reqs <- func(c *core.Core) { fn(c); close(done) }
-	<-done
+	req := func(c *core.Core) { fn(c); close(done) }
+	select {
+	case rt.reqs <- req:
+	case <-rt.stopped:
+		return ErrStopped
+	}
+	select {
+	case <-done:
+		return nil
+	case <-rt.stopped:
+		// The request may have been taken just before Loop returned.
+		select {
+		case <-done:
+			return nil
+		default:
+			return ErrStopped
+		}
+	}
+}
+
+// stopCore tells the waiters of Do that the core goroutine is gone.
+func (rt *Runtime) stopCore() {
+	rt.stopOnce.Do(func() { close(rt.stopped) })
 }
 
 // Loop drives the core until ctx is done. stopIf is evaluated on the core
 // goroutine after each wakeup.
 func (rt *Runtime) Loop(ctx context.Context, stopIf func(*core.Core) bool) {
 	c := rt.C
+	defer rt.stopCore()
 	timer := time.NewTimer(time.Millisecond)
 	defer timer.Stop()
 	var routeDirty time.Time
@@ -488,6 +584,7 @@ func (rt *Runtime) handle(m msg) {
 		}
 		return
 	}
+	rt.sink.queued.Add(-int64(len(m.pkts)))
 	for i := range m.pkts {
 		if debugPkt {
 			p := &m.pkts[i]
@@ -525,6 +622,20 @@ func (rt *Runtime) Close() {
 		}
 		rt.evw.close()
 	}
+}
+
+// CloseEvents flushes the --events output and stops its writer: call it
+// once the core has stopped, before the exit status is decided. It returns
+// the first failure (a write error, or a count of events lost to a slow
+// consumer), nil without --events and on a clean run.
+func (rt *Runtime) CloseEvents() error {
+	if rt.evw == nil {
+		return nil
+	}
+	if rt.C != nil {
+		rt.C.Flush()
+	}
+	return rt.evw.close()
 }
 
 // PcapFilter is a tcpdump/libpcap filter for this run's packets: the TCP
