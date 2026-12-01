@@ -210,8 +210,15 @@ type AnycastSnap struct {
 
 // ServerSnap is one server behind the address.
 type ServerSnap struct {
-	Name     string      `json:"name"`
-	Hz       ClockRate   `json:"ts_hz"`
+	Name string    `json:"name"`
+	Hz   ClockRate `json:"ts_hz"`
+	// Boot is when the server's TCP timestamp clock read zero (--boot-time):
+	// its boot time if it sends the clock without an offset, the latest of
+	// the times a whole clock period (2^32 ticks) apart.
+	Boot *time.Time `json:"ts_boot,omitempty"`
+	// Wrap is the clock's period in seconds (2^32 ticks): the server booted
+	// at Boot or a whole number of periods earlier (with --boot-time).
+	Wrap     float64     `json:"ts_wrap_s,omitempty"`
 	Ports    int         `json:"ports"`
 	Measured []wire.Port `json:"measured_sports,omitempty"`
 	Flows    []string    `json:"measured_flows,omitempty"`
@@ -438,7 +445,7 @@ func (c *Core) flowSnap(f *Flow, hops bool) FlowSnap {
 	add(sm.avail == AvailUp && sm.quality == QUnknown && sm.epoch > 0, FlagQualityPending)
 	// RTT
 	var v []uint32
-	f.rtt.ring.Do(func(x rttSample) { v = append(v, x.us) })
+	f.rtt.shown(func(x rttSample) { v = append(v, x.us) })
 	sum := stats.Summarize(v)
 	s.RTT = RTTSnap{N: int(f.rtt.n), Last: f.rtt.last, Min: f.rtt.min, Max: f.rtt.max, Median: sum.Median, P95: sum.P95,
 		Jitter: f.rtt.jit.J, Window: sum.N, BaselineKnown: f.rtt.baseline.established}
@@ -688,7 +695,7 @@ func (c *Core) groupSnap(g *Group) GroupSnap {
 		if r, ok := stats.Rate(fw.Failures(), fw.Valid); ok && (!worstOK || r > worst) {
 			worst, worstOK = r, true
 		}
-		f.rtt.ring.Do(func(x rttSample) { rtts = append(rtts, x.us) })
+		f.rtt.shown(func(x rttSample) { rtts = append(rtts, x.us) })
 	}
 	s.W5 = winSnap(w)
 	if worstOK {
@@ -756,7 +763,10 @@ func (tl *treeLayout) pool(f *Flow, t TTL) []*Flow {
 			break
 		}
 	}
-	if gi < 0 || t < 1 {
+	// A TTL past the route as the tree draws it (its DST row is the last):
+	// the port's own observations go further (a trace to --max-ttl on a
+	// route whose end is not known), and they pool alone.
+	if gi < 0 || t < 1 || int(t) > len(tl.parts[gi])+1 {
 		return []*Flow{f}
 	}
 	dst := int(t) == len(tl.parts[gi])+1 // the route's DST row is not shared
@@ -771,7 +781,7 @@ func (tl *treeLayout) pool(f *Flow, t TTL) []*Flow {
 		out = append(out, g.Members...)
 		out = append(out, g.Tentative...)
 	}
-	if len(out) == 0 || t > TTL(len(tl.parts[gi]))+1 {
+	if len(out) == 0 {
 		return []*Flow{f}
 	}
 	return out
@@ -1076,7 +1086,7 @@ func (c *Core) e2eFlowsAsHop(fl []*Flow, h *HopSnap) {
 		valid += f.C.Valid()
 		fail += f.C.Failures()
 		from := len(v)
-		f.rtt.ring.Do(func(x rttSample) { v = append(v, x.us) })
+		f.rtt.shown(func(x rttSample) { v = append(v, x.us) })
 		if sh, sp, ok := stats.Level(v[from:], e2eRecent); ok {
 			h.rttKnown = true
 			h.rttUp = h.rttUp || sh
@@ -1147,6 +1157,10 @@ func (c *Core) anycastSnap(ep *Endpoint) *AnycastSnap {
 	out := &AnycastSnap{Status: a.status, Explored: a.explored, Answers: len(a.answers), Moved: a.moved, Unknown: a.unknownClk, Phantoms: a.phantoms, GivenUp: a.stuck}
 	for _, s := range a.servers {
 		ss := ServerSnap{Name: s.Name(), Hz: s.Hz, Ports: len(s.ports), State: RowNotMeasured}
+		if c.cfg.BootTime {
+			b := acBootTime(s.Offset, s.Hz, c.nowRT)
+			ss.Boot, ss.Wrap = &b, float64(1<<32)/float64(s.Hz)
+		}
 		fl := c.measuredOf(ep, s)
 		for _, f := range fl {
 			ss.Measured = append(ss.Measured, f.SPort())

@@ -422,9 +422,33 @@ func AnycastLine(e core.EPSnap) string {
 var ServerHeader = strings.Replace(HopHeader, "TTL   HOST    ", "      SERVER  ", 1)
 
 // ServerHeaderFor is ServerHeader with the PLUGIN column when names has
-// plugins (what the application plugin notes about each server).
-func ServerHeaderFor(names Names) string {
-	return strings.Replace(HopHeaderFor(names), "TTL   HOST    ", "      SERVER  ", 1)
+// plugins (what the application plugin notes about each server), and with
+// the BOOT column when boot is set (--boot-time).
+func ServerHeaderFor(names Names, boot bool) string {
+	h := strings.Replace(HopHeaderFor(names), "TTL   HOST    ", "      SERVER  ", 1)
+	if boot {
+		h = putAt(h, serverBootCol, "BOOT")
+	}
+	return h
+}
+
+// serverBootCol is where the BOOT column of the server list starts: in the
+// host column, after the longest server name with its clock rate
+// ("server S123 (1000 Hz)").
+const serverBootCol = 28
+
+// bootLayout is how the BOOT column shows a boot time.
+const bootLayout = "2006-01-02 15:04:05"
+
+// putAt writes s over the spaces of line at rune column col; it leaves the
+// line as it is where they are not spaces (a longer name), so nothing is
+// overwritten.
+func putAt(line string, col int, s string) string {
+	r := []rune(line)
+	if col+len([]rune(s)) > len(r) || strings.TrimSpace(string(r[col-1:col+len([]rune(s))])) != "" {
+		return line
+	}
+	return string(r[:col]) + s + string(r[col+len([]rune(s)):])
 }
 
 // ServerLine is one server of the list: its end-to-end numbers in the
@@ -454,7 +478,11 @@ func ServerLine(s core.ServerSnap, routes []string, names Names, cs CellStyle) s
 	if s.App[0] > 0 {
 		tag += fmt.Sprintf(" · app %d of %d failed", s.App[1], s.App[0])
 	}
-	return HopLineStyled(h, names, "", "", cs) + "  " + tag
+	line := HopLineStyled(h, names, "", "", cs)
+	if s.Boot != nil {
+		line = putAt(line, serverBootCol, s.Boot.Format(bootLayout))
+	}
+	return line + "  " + tag
 }
 
 // RouteState is the state word of a route: OK, LOSS, DOWN, WARMUP,

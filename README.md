@@ -283,7 +283,10 @@ TTL   HOST                                      Loss%  Snt    Last     Med     P
   * **`Esc`** — goes back.
   * **`Tab`** — switches endpoint.
   * **`p`** — pauses the screen (measuring continues).
-  * **`r`** — starts a new measurement epoch.
+  * **`r`** — resets the counters on the screen (Snt, Loss%, RTT); routes
+    and verdicts go on.
+  * **`R`** — full reset: a new measurement epoch, routes observed afresh,
+    a fresh warmup.
   * **`Ctrl-L`** — redraws the whole screen (after another program wrote
     over it).
   * **`?`** — help.

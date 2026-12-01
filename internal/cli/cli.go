@@ -52,6 +52,22 @@ func writeDebugFile(path string, b []byte) error {
 	return f.Close()
 }
 
+// writeAnycastDump writes the census answers to MPMTR_DEBUG_ANYCAST, when it
+// is set, once the measuring loop has stopped (report and live mode).
+func writeAnycastDump(c *core.Core, stderr io.Writer) {
+	p := os.Getenv("MPMTR_DEBUG_ANYCAST")
+	if p == "" {
+		return
+	}
+	b, err := json.Marshal(c.AnycastAnswers(0))
+	if err == nil {
+		err = writeDebugFile(p, b)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "mpmtr: MPMTR_DEBUG_ANYCAST:", err)
+	}
+}
+
 // Version of mpmtr, set at build time (make sets it from git describe):
 // -ldflags "-X github.com/hotid/mpmtr/internal/cli.Version=v1.2.3".
 // Without it (go install, go build) the module version Go recorded in the
@@ -118,20 +134,20 @@ const (
 )
 
 type flags struct {
-	report, json, noDNS, dns, v4, v6, discover, noDiscovery, noQuoteFallback, sharedHops, anycast, help, version bool
-	asn, ix                                                                                                      bool
-	geoip                                                                                                        string
-	hopInfoInterval                                                                                              time.Duration
-	hopInfo                                                                                                      multiFlag
-	app                                                                                                          string
-	appInterval, appTimeout                                                                                      time.Duration
-	traceOnFailure                                                                                               bool
-	count, flows, maxTTL, maxInflight, tos, fwmark                                                               int
-	flowLabel                                                                                                    int
-	interval, timeout, hopTimeout, reportTimeout                                                                 time.Duration
-	pps, endpointPPS, responderPPS                                                                               float64
-	sportRange, srcPorts, src, iface, events                                                                     string
-	set                                                                                                          map[string]bool
+	report, json, noDNS, dns, v4, v6, discover, noDiscovery, noQuoteFallback, sharedHops, anycast, bootTime, utc, help, version bool
+	asn, ix                                                                                                                     bool
+	geoip                                                                                                                       string
+	hopInfoInterval                                                                                                             time.Duration
+	hopInfo                                                                                                                     multiFlag
+	app                                                                                                                         string
+	appInterval, appTimeout                                                                                                     time.Duration
+	traceOnFailure                                                                                                              bool
+	count, flows, maxTTL, maxInflight, tos, fwmark                                                                              int
+	flowLabel                                                                                                                   int
+	interval, timeout, hopTimeout, reportTimeout                                                                                time.Duration
+	pps, endpointPPS, responderPPS                                                                                              float64
+	sportRange, srcPorts, src, iface, events                                                                                    string
+	set                                                                                                                         map[string]bool
 }
 
 func newFlagSet(f *flags, out io.Writer) *flag.FlagSet {
@@ -180,6 +196,7 @@ func newFlagSet(f *flags, out io.Writer) *flag.FlagSet {
 	i(&f.maxInflight, 0, "maximum probes in flight (0 = derived from --pps and --timeout)", "max-inflight")
 	fs.BoolVar(&f.sharedHops, "shared-hops", false, "probe a hop shared by several measured ports from one of them only")
 	fs.BoolVar(&f.anycast, "anycast", false, "tell the servers behind the address apart (TCP timestamp clocks) and measure every one")
+	fs.BoolVar(&f.bootTime, "boot-time", false, "with --anycast: each server's boot time read off its TCP timestamp clock (true where the servers send it without an offset: tcp_timestamps=2, or Linux before 4.10)")
 	fs.StringVar(&f.app, "app", "", "application check plugin: \"NAME [ARGS]\" (mpmtr-app-NAME next to mpmtr or in PATH, or a path)")
 	fs.Var(&f.hopInfo, "hop-info", "hop information plugin: \"NAME [ARGS]\" (mpmtr-hop-NAME next to mpmtr or in PATH, or a path); repeatable")
 	d(&f.hopInfoInterval, 0, "refresh what the --hop-info plugins say at this interval (0 = ask each address once)", "hop-info-interval")
@@ -207,6 +224,7 @@ func newFlagSet(f *flags, out io.Writer) *flag.FlagSet {
 	b(&f.noQuoteFallback, false, "disable ICMP quote seq-mismatch fallback correlation", "no-quote-fallback")
 	b(&f.help, false, "help", "h", "help")
 	b(&f.version, false, "print version", "version")
+	b(&f.utc, false, "show every time in UTC (screen, reports, events, JSON, boot times)", "utc")
 	return fs
 }
 
@@ -356,6 +374,9 @@ func Build(f *flags, targets []string, stdout, stderr io.Writer) (*app.Options, 
 	}
 	if f.maxTTL < 1 || f.maxTTL > 255 {
 		return nil, errors.New("--max-ttl must be 1..255")
+	}
+	if f.bootTime && !f.anycast {
+		return nil, errors.New("--boot-time needs --anycast: it is read off the clocks the census tells the servers apart by")
 	}
 	// maxPPS is the highest rate any of --pps, --endpoint-pps and
 	// --responder-pps accepts: 100000 probes a second is a hundred times
@@ -531,7 +552,7 @@ func Build(f *flags, targets []string, stdout, stderr io.Writer) (*app.Options, 
 		MaxFlows: len(ports), MaxTTL: core.TTL(f.maxTTL), E2ETTL: e2eTTL, PPS: f.pps, EndpointPPS: f.endpointPPS,
 		MaxInflight: f.maxInflight, ResponderPPS: f.responderPPS, Discovery: !f.noDiscovery,
 		TraceOnFailure: f.traceOnFailure, QuoteFallback: !f.noQuoteFallback,
-		DiscoverOnly: f.discover, Seed: 1, SharedHops: f.sharedHops, Anycast: f.anycast,
+		DiscoverOnly: f.discover, Seed: 1, SharedHops: f.sharedHops, Anycast: f.anycast, BootTime: f.bootTime,
 		App: f.app != "", AppInterval: f.appInterval, AppTimeout: f.appTimeout}
 	if words := splitArgs(f.app); len(words) > 0 {
 		// --app "NAME ARGS...": the plugin and its own arguments
@@ -664,6 +685,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "mpmtr", Version)
 		return ExitOK
 	}
+	if f.utc {
+		time.Local = time.UTC // every time mpmtr formats: the screen, the reports, the events, JSON
+	}
 	o, err := Build(f, targets, stdout, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "mpmtr:", err)
@@ -722,13 +746,7 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 	var events []core.Event
 	var inc []string
 	finish := func(c *core.Core) {
-		if p := os.Getenv("MPMTR_DEBUG_ANYCAST"); p != "" {
-			if b, err := json.Marshal(c.AnycastAnswers(0)); err == nil {
-				if err := writeDebugFile(p, b); err != nil {
-					fmt.Fprintln(o.Stderr, "mpmtr: MPMTR_DEBUG_ANYCAST:", err)
-				}
-			}
-		}
+		writeAnycastDump(c, o.Stderr)
 		c.StopDiscovery()
 		c.EvaluateNow()
 		c.Flush()
@@ -927,6 +945,7 @@ func runLive(ctx context.Context, rt *app.Runtime, o *app.Options) int {
 		fmt.Fprintf(o.Stderr, "mpmtr: panic in the measuring loop: %v\n%s", p.value, p.stack)
 		return ExitError
 	}
+	writeAnycastDump(rt.C, o.Stderr) // the core goroutine has stopped
 	if err := rt.Err(); err != nil {
 		if evErr := rt.CloseEvents(); evErr != nil {
 			fmt.Fprintln(o.Stderr, "mpmtr:", evErr)

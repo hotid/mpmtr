@@ -1138,6 +1138,70 @@ func TestFocusSweepCoversPathEveryInterval(t *testing.T) {
 	}
 }
 
+// A port that is DOWN behind a black hole (four routers answer, nothing
+// after them, the destination never) has no known length. In focus its
+// answering routers are probed in parallel in every slot its E2E probes
+// leave free (a DOWN port gives every second one to its trace), and the
+// silent TTLs past them in turn, one per trace, up to the refresh limit —
+// not crawled serially to --max-ttl before the next trace may start.
+func TestFocusUnknownLength(t *testing.T) {
+	cfg := simpleCfg()
+	cfg.Flows, cfg.Discovery = 4, true
+	const dead = wire.Port(20000)
+	hole := linear(10, 2*time.Millisecond)
+	for i := 4; i < len(hole.hops); i++ {
+		hole.hops[i].silent = true
+	}
+	hole.loss, hole.noReply = 1, true
+	ok := linear(10, 2*time.Millisecond)
+	s := newSim(t, cfg, func(f *Flow, _ Mono) *simPath {
+		if f.SPort() == dead {
+			return hole
+		}
+		return ok
+	})
+	ep := s.add(8)
+	s.run(2 * time.Minute)
+	f := flowBySport(ep, dead)
+	if f == nil || !f.Role.Monitored() || f.State() != FDown || f.route.distance != 0 {
+		t.Fatalf("the dead port: %v, state %v, distance %v", f, f.State(), f.route.distance)
+	}
+	if !s.c.SetFocus(0, dead) {
+		t.Fatal("focus refused")
+	}
+	s.run(time.Second)
+	before := make([]uint64, 64)
+	for ttl := TTL(1); ttl <= f.route.top(); ttl++ {
+		before[ttl] = f.route.hop(ttl).Sent
+	}
+	const secs = 30
+	s.run(secs * time.Second)
+	for ttl := TTL(1); ttl <= 4; ttl++ {
+		if n := f.route.hop(ttl).Sent - before[ttl]; n < secs/2-3 {
+			t.Errorf("answering TTL %d: %d probes in %d s of focus, want one in about every second interval", ttl, n, secs)
+		}
+	}
+	s.run(secs * time.Second) // the tail goes one TTL per trace: give it a full turn
+	lim := s.c.refreshLimit(f)
+	if lim > 14 {
+		t.Fatalf("the trace goes to TTL %d: past the refresh limit", lim)
+	}
+	for ttl := TTL(5); ttl <= lim; ttl++ {
+		var n uint64
+		if ttl <= f.route.top() {
+			n = f.route.hop(ttl).Sent - before[ttl]
+		}
+		if n == 0 {
+			t.Errorf("silent TTL %d (of %d) not probed in %d s of focus", ttl, lim, 2*secs)
+		}
+	}
+	for ttl := lim + 1; ttl <= f.route.top(); ttl++ {
+		if n := f.route.hop(ttl).Sent - before[ttl]; n > 0 {
+			t.Errorf("TTL %d past the limit %d probed %d times", ttl, lim, n)
+		}
+	}
+}
+
 // A single port with a short path (three routers, distance 4 — below the
 // five the burst heuristic wants of an estimate) is traced in full every
 // interval too.

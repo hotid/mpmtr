@@ -15,8 +15,11 @@ servers whose clocks cannot be distinguished count as one.
 * **Telling servers apart.** Every SYN carries the TCP timestamp option;
   the server's SYN/ACK returns its clock (TSval). `TSval − t·Hz (mod 2³²)`
   is constant per server, so answers cluster by server. Rates 1000, 250 and
-  100 Hz are tried; tolerance 50 ms plus half a SYN-cookie quantum (64
-  ticks — a SYN cookie keeps only the upper bits of the clock).
+  100 Hz are tried; tolerance 50 ms plus a whole SYN-cookie quantum (64
+  ticks — a SYN cookie keeps only the upper bits of the clock, and a server
+  under the census's bursts answers both with and without cookies, so its
+  answers spread over the whole quantum). Clocks closer than the tolerance
+  (114 ms at 1000 Hz, 308 ms at 250 Hz) are not told apart.
 
   A cluster is a server only when:
   * it is narrow (every offset within tolerance of the centre),

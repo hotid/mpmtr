@@ -52,6 +52,12 @@ var srvCols = []struct {
 	less func(a, b core.ServerSnap) bool
 }{
 	{"SERVER", func(a, b core.ServerSnap) bool { return serverNum(a.Name) < serverNum(b.Name) }},
+	{"BOOT", func(a, b core.ServerSnap) bool { // --boot-time: the latest boot first
+		if (a.Boot == nil) != (b.Boot == nil) {
+			return b.Boot == nil
+		}
+		return a.Boot != nil && a.Boot.After(*b.Boot)
+	}},
 	{"Loss%", func(a, b core.ServerSnap) bool {
 		x, y := a.E2E.Loss, b.E2E.Loss
 		if (x == nil) != (y == nil) {
@@ -395,10 +401,10 @@ func Run(ctx context.Context, rt *app.Runtime, out *os.File, version string) err
 }
 
 // needsSnapshot: the key changed what must be asked of the measuring loop —
-// a reset, focus, another endpoint (a snapshot holds one), or the single-flow
+// a reset (r or R), focus, another endpoint (a snapshot holds one), or the single-flow
 // view (its hops are built only for it).
 func needsSnapshot(key string, ep0 core.EndpointID, view0 int, ep core.EndpointID, view int) bool {
-	return key == "r" || key == "f" || ep != ep0 || (view == viewFlow && view0 != viewFlow)
+	return key == "r" || key == "R" || key == "f" || ep != ep0 || (view == viewFlow && view0 != viewFlow)
 }
 
 // splitKeys cuts terminal input into keys: an escape sequence (CSI "ESC [
@@ -539,8 +545,11 @@ func (u *UI) key(k []byte) (quit bool) {
 		u.paused = !u.paused
 		u.flash(map[bool]string{true: "screen paused (measurements continue)", false: "resumed"}[u.paused])
 	case s == "r":
+		_ = u.rt.Do(func(c *core.Core) { c.ResetCounters() })
+		u.flash("counters reset: routes and verdicts go on")
+	case s == "R":
 		_ = u.rt.Do(func(c *core.Core) { c.ResetStats() })
-		u.flash("statistics reset: new measurement epoch, warmup restarted")
+		u.flash("full reset: new measurement epoch, warmup restarted")
 	case s == "d":
 		u.view = (u.view + 1) % numViews
 		if u.view == viewServers && !u.hasServers() {
@@ -557,6 +566,9 @@ func (u *UI) key(k []byte) (quit bool) {
 			keep = sv[u.srvSel].Name
 		}
 		u.srvSort = (u.srvSort + step) % len(srvCols)
+		if srvCols[u.srvSort].name == "BOOT" && !u.hasBoot() {
+			u.srvSort = (u.srvSort + step) % len(srvCols) // no BOOT column without --boot-time
+		}
 		for i, sv := range u.serverList() {
 			if sv.Name == keep {
 				u.srvSel = i
@@ -918,7 +930,7 @@ func (u *UI) render(s *core.Snapshot) {
 		if u.srvSel >= len(sv) {
 			u.srvSel = max(0, len(sv)-1)
 		}
-		head := report.ServerHeaderFor(names)
+		head := report.ServerHeaderFor(names, u.hasBoot())
 		if col := srvCols[u.srvSort%len(srvCols)].name; col != "STATE" { // STATE has no header of its own
 			head = markCol(head, col)
 		}
@@ -1107,7 +1119,8 @@ var helpText = []string{
 	"  ?  h           this help; Esc closes it; ↑ ↓ PgUp PgDn scroll it",
 	"  d              next view: route tree → servers (--anycast) → flow table → one flow",
 	"  p              pause the screen; measuring goes on",
-	"  r              reset the statistics: a new measurement epoch, warm-up starts again",
+	"  r              reset the counters on the screen (Snt, Loss%, RTT): routes and verdicts go on",
+	"  R              full reset: a new measurement epoch, routes observed afresh, warm-up again",
 	"  Tab  n         next endpoint (several targets)",
 	"  Ctrl-L         redraw the whole screen",
 	"",
@@ -1361,6 +1374,19 @@ func (u *UI) foldToRoutes() {
 			u.folded[p] = true
 		}
 	}
+}
+
+// hasBoot: the server list has the BOOT column (--boot-time).
+func (u *UI) hasBoot() bool {
+	if !u.hasServers() {
+		return false
+	}
+	for _, s := range u.last.Endpoints[u.ep].Anycast.Servers {
+		if s.Boot != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // serverList: the current endpoint's servers in name order (S1, S2, …).

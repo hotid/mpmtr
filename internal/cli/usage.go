@@ -90,6 +90,13 @@ SERVERS AND APPLICATIONS
                           own port and shown after its route's DST. Default
                           ports 20000-22047. Not possible where servers use a
                           clock per connection (then it says so)
+      --boot-time         with --anycast: each server's boot time read off its
+                          clock, in the BOOT column of the server list (sorted
+                          by s ← → like the others), to match it with
+                          uptime -s on the hosts (minus whole clock periods:
+                          49.7 days at 1000 Hz, 198.8 at 250 Hz); without an
+                          offset on the servers: tcp_timestamps=2, or Linux
+                          before 4.10
       --app "NAME [ARGS]" application check of every measured server by a plugin
                           (mpmtr-app-NAME): a real connection from the port's
                           own source port, the plugin speaks the protocol and
@@ -142,11 +149,13 @@ HOP ANNOTATIONS           (shown in FLAGS where they change along a route)
 OTHER
   -h, --help              this text
       --version           print the version
+      --utc               every time in UTC (screen, reports, events, JSON,
+                          the boot times of --boot-time)
 
 INTERACTIVE KEYS
   q quit (an end of input on the terminal quits too; a redirected input that
     ends leaves the screen until Ctrl-C) · p pause screen (measuring continues) ·
-  r reset statistics ·
+  r reset the counters (routes and verdicts go on) · R full reset (new epoch) ·
   d next view (route tree / flow table / one flow / servers with --anycast) ·
   s ← → sort the flow table or the servers ·
   f focus: trace the open flow every interval ·

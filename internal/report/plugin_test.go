@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hotid/mpmtr/internal/core"
 )
@@ -66,7 +67,7 @@ func TestServerLinePluginColumn(t *testing.T) {
 	names := pluginNames{width: 6}
 	s := core.ServerSnap{Name: "S4", Hz: 1000, Ports: 3}
 	s.E2E.AppNote = "200"
-	head := ServerHeaderFor(names)
+	head := ServerHeaderFor(names, false)
 	line := ServerLine(s, nil, names, CellStyle{})
 	col := strings.Index(head, "PLUGIN")
 	if col < 0 || !strings.Contains(head, "SERVER") {
@@ -75,7 +76,22 @@ func TestServerLinePluginColumn(t *testing.T) {
 	if got := []rune(line); len(got) < col+3 || string(got[col:col+3]) != "200" {
 		t.Fatalf("note not under PLUGIN (column %d):\n%s\n%s", col, head, line)
 	}
-	if strings.Contains(ServerHeaderFor(nil), "PLUGIN") || strings.Contains(ServerLine(s, nil, nil, CellStyle{}), "200") {
+	if strings.Contains(ServerHeaderFor(nil, false), "PLUGIN") || strings.Contains(ServerLine(s, nil, nil, CellStyle{}), "200") {
 		t.Fatalf("PLUGIN column without plugins")
+	}
+	if strings.Contains(head, "BOOT") || strings.Contains(line, "2026") {
+		t.Fatalf("BOOT column without --boot-time:\n%s\n%s", head, line)
+	}
+	// With --boot-time the boot time stands in its own column, under BOOT.
+	b := time.Date(2026, 11, 14, 3, 22, 41, 0, time.Local)
+	s.Boot = &b
+	bh := ServerHeaderFor(names, true)
+	bl := ServerLine(s, nil, names, CellStyle{})
+	at := strings.Index(bh, "BOOT")
+	if at < 0 || !strings.HasPrefix(string([]rune(bl)[at:]), "2026-11-14 03:22:41") {
+		t.Fatalf("boot time not under BOOT (column %d):\n%s\n%s", at, bh, bl)
+	}
+	if got := []rune(bl); string(got[col:col+3]) != "200" {
+		t.Fatalf("BOOT moved the PLUGIN column:\n%s\n%s", bh, bl)
 	}
 }

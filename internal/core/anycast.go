@@ -19,9 +19,13 @@ import (
 // each port to its server, and stops when new ports keep landing on known
 // servers. Every server then gets --flows measured ports.
 //
-// Clustering rules: rates 1000/250/100 Hz, tolerance 50 ms plus half a
-// SYN-cookie quantum (64 ticks), a server needs >= 3 answers from >= 2
-// ports spread in time. Where the server's kernel randomizes the offset per
+// Clustering rules: rates 1000/250/100 Hz, tolerance 50 ms plus a whole
+// SYN-cookie quantum (64 ticks: a server under the census's bursts answers
+// with and without cookies, and a cookie's TSval is its clock rounded down
+// to the quantum, so one server's answers spread over a full quantum), a
+// server needs >= 3 answers from >= 2 ports spread in time. Clocks closer
+// than that tolerance (114 ms at 1000 Hz, 308 ms at 250 Hz) are not told
+// apart. Where the server's kernel randomizes the offset per
 // connection (Linux with tcp_timestamps=1 that mixes the ports into the
 // offset) every port looks like its own clock: then the servers cannot be
 // told apart and the mode says so.
@@ -333,11 +337,33 @@ func (c *Core) acAdd(ep *Endpoint, port wire.Port, tsval uint32, rt Wall) {
 	a.unclustered++
 }
 
-func acTolTicks(hz ClockRate) uint32 { return uint32(math.Round(acTolMs*float64(hz)/1000)) + acQuant/2 }
+// acTolTicks is how far a server's answers may lie from the centre of its
+// cluster: the jitter (acTolMs) plus a whole cookie quantum, since answers
+// with and without a SYN cookie both occur and the centre (a median) can
+// sit at either end of the quantum.
+func acTolTicks(hz ClockRate) uint32 { return uint32(math.Round(acTolMs*float64(hz)/1000)) + acQuant }
 
 func acOffset(tsval uint32, rt Wall, hz ClockRate) uint32 {
 	ticks := int64(math.Floor(float64(rt) * float64(hz) / 1e9))
 	return tsval + acQuant/2 - uint32(ticks)
+}
+
+// acBootTime is when a server's TCP timestamp clock of offset off read zero,
+// seen at realtime now: the server's boot time where it sends the clock as
+// is. The clock wraps every 2^32 ticks (49.7 days at 1000 Hz), so this is
+// the latest boot time it can mean. A 1000 Hz clock counts milliseconds
+// from boot (Linux 4.13 and later); the slower ones are jiffies, which
+// start 300 seconds before zero.
+func acBootTime(off uint32, hz ClockRate, now Wall) time.Time {
+	ticksNow := off - acQuant/2 + uint32(int64(math.Floor(float64(now)*float64(hz)/1e9)))
+	up := time.Duration(float64(ticksNow) / float64(hz) * 1e9)
+	if hz != Rate1000 {
+		up += 300 * time.Second
+		if wrap := time.Duration(float64(1<<32) / float64(hz) * 1e9); up >= wrap {
+			up -= wrap
+		}
+	}
+	return time.Unix(0, int64(now)).Add(-up).Round(time.Second)
 }
 
 func acMatch(s *Server, tsval uint32, rt Wall) bool {

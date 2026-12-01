@@ -38,10 +38,14 @@ func (c *Core) onOutgoingTCP(p *wire.Packet) {
 	case p.Flags&(wire.SYN|wire.ACK|wire.RST) == wire.SYN:
 		pr := c.bySeq[p.Seq]
 		if pr == nil {
-			// Our port range, unknown seq: if it belongs to a flow with an
-			// active probe, something rewrote the sequence number locally.
+			// Our port range, unknown seq, while a probe of the flow waits
+			// for its own SYN to be seen: something may rewrite sequence
+			// numbers locally — or this is a late copy of an earlier probe
+			// (the same packet captured again on a bond or VLAN's lower
+			// interface after the probe was done). Only the active probe's
+			// own SYN never showing up proves the rewrite (see finalize).
 			if f := c.tuples[mkTuple(p.Src, p.SPort, p.Dst, p.DPort)]; f != nil && f.active != nil && !f.active.txSeen && !c.appOwns(f) {
-				c.invalidate(f, InvalidSeqRewrite)
+				f.seqSuspect = f.active.id
 			}
 			return
 		}
@@ -56,6 +60,9 @@ func (c *Core) onOutgoingTCP(p *wire.Packet) {
 		}
 		if f.IfIndex == 0 || int(p.IfIndex) == f.IfIndex {
 			pr.txIfOK = true
+		}
+		if f.seqSuspect == pr.id {
+			f.seqSuspect = 0 // our own SYN went out unchanged: the other one was a stray copy
 		}
 		if !pr.txSeen {
 			pr.txSeen = true

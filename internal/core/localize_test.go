@@ -79,3 +79,29 @@ func TestSegmentsInAllCountsGroups(t *testing.T) {
 		t.Fatalf("A→B in both groups counted %d times, want 2", n[ab])
 	}
 }
+
+// A port's own observations can go past its route as the tree draws it (a
+// trace to --max-ttl on a route whose end is not known): those TTLs pool
+// the port alone instead of slicing past the route.
+func TestTreeLayoutPoolPastRoute(t *testing.T) {
+	g := &Group{ID: "G1"}
+	h := &Group{ID: "G2"}
+	f := &Flow{Num: 1, group: g}
+	o := &Flow{Num: 2, group: h}
+	g.Members, h.Members = []*Flow{f}, []*Flow{o}
+	known := func(a byte) hopElem { return hopElem{kind: eKnown, addr: netip.AddrFrom4([4]byte{10, 0, a, 1})} }
+	tl := treeLayout{groups: []*Group{g, h}, parts: [][]hopElem{
+		{known(1), known(2), known(3)},
+		{known(1), known(2), known(3), known(4), known(5), known(6), known(7), known(8)},
+	}}
+	for ttl := TTL(1); ttl <= 30; ttl++ {
+		p := tl.pool(f, ttl)
+		want := 2
+		if ttl > 3 {
+			want = 1 // its DST row, then past its route: alone
+		}
+		if len(p) != want {
+			t.Fatalf("TTL %d: pool of %d ports, want %d", ttl, len(p), want)
+		}
+	}
+}

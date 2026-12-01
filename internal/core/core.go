@@ -906,6 +906,16 @@ func (c *Core) finalize(p *Probe) {
 	if p.id == 0 {
 		return
 	}
+	if f := p.flow; f.seqSuspect == p.id {
+		f.seqSuspect = 0
+		// A SYN with another sequence number went out instead of this
+		// probe's, which never showed up: the sequence number was rewritten
+		// on this host. (A cancelled probe ends before its SYN may be seen:
+		// that proves nothing.)
+		if !p.txSeen && p.outcome != OutCancelled {
+			c.invalidate(f, InvalidSeqRewrite)
+		}
+	}
 	if p.gotSynAck && !p.rstSeen {
 		p.flow.C.RstMissing++
 	}

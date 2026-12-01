@@ -418,6 +418,60 @@ func TestResetStats(t *testing.T) {
 	}
 }
 
+// Resetting the counters zeroes what the screen counts and nothing else:
+// the verdicts and the routes go on, the evaluation keeps its RTT samples,
+// no event is emitted, and the numbers count again from there.
+func TestResetCounters(t *testing.T) {
+	p := linear(3, 10*time.Millisecond)
+	s := newSim(t, simpleCfg(), func(*Flow, Mono) *simPath { return p })
+	s.c.cfg.Discovery = true
+	ep := s.add(16)
+	s.run(60 * time.Second)
+	s.c.Flush()
+	n := len(s.events)
+	type before struct {
+		state FState
+		rver  int
+		ring  int
+	}
+	was := map[*Flow]before{}
+	for _, f := range monitored(ep) {
+		if f.State() != FOK || f.route.top() == 0 {
+			t.Fatalf("%s: %s, %d hops before the reset", f.Name(), f.State(), f.route.top())
+		}
+		was[f] = before{f.State(), f.route.Ver, f.rtt.ring.Len()}
+	}
+	s.c.ResetCounters()
+	snap := s.c.Snapshot(SnapOpts{Hops: true, Only: AllEndpoints})
+	for _, fs := range snap.Endpoints[0].Flows {
+		if fs.RTT.N != 0 || fs.RTT.Window != 0 {
+			t.Fatalf("%s: RTT still counted after the reset: %+v", fs.Name, fs.RTT)
+		}
+		for _, h := range fs.Hops {
+			if h.Kind != KindDst && h.Sent != 0 {
+				t.Fatalf("%s TTL %d: %d probes still counted", fs.Name, h.TTL, h.Sent)
+			}
+		}
+	}
+	for f, b := range was {
+		if f.C.Sent != 0 || f.State() != b.state || f.route.Ver != b.rver || f.rtt.ring.Len() != b.ring {
+			t.Fatalf("%s: sent %d, state %s (was %s), route v%d (was v%d), ring %d (was %d)",
+				f.Name(), f.C.Sent, f.State(), b.state, f.route.Ver, b.rver, f.rtt.ring.Len(), b.ring)
+		}
+	}
+	s.run(20 * time.Second)
+	s.c.Flush()
+	if len(s.events) != n {
+		t.Fatalf("reset produced events: %v", evTypes(s.events[n:]))
+	}
+	snap = s.c.Snapshot(SnapOpts{Hops: true, Only: AllEndpoints})
+	for _, fs := range snap.Endpoints[0].Flows {
+		if fs.State != FOK || fs.RTT.N == 0 || fs.RTT.Window != fs.RTT.N {
+			t.Fatalf("%s after 20 s: %s, RTT %+v", fs.Name, fs.State, fs.RTT)
+		}
+	}
+}
+
 // ICMP unreachable is a separate network failure, not a timeout.
 func TestUnreachable(t *testing.T) {
 	p := linear(3, 10*time.Millisecond)
@@ -2374,5 +2428,49 @@ func TestLossStartKeepsRealLoss(t *testing.T) {
 	tl := newTreeLayout(ep)
 	if _, sup := lossStartTTL(&tl, a); !strings.Contains(sup, "starts at TTL 3") {
 		t.Fatalf("loss that persists on every port is not reported: %q", sup)
+	}
+}
+
+// A stray copy of a port's earlier SYN (the same packet captured again on a
+// bond's or VLAN's lower interface, after its probe was done) is not a local
+// sequence rewrite: the port's current probe still shows its own SYN.
+func TestStraySYNCopyNotSeqRewrite(t *testing.T) {
+	p := linear(3, 300*time.Microsecond)
+	s := newSim(t, simpleCfg(), func(*Flow, Mono) *simPath { return p })
+	s.c.cfg.Discovery = true
+	s.dupPrev = func(*Flow) bool { return true }
+	s.txLag = Mono(2 * time.Millisecond)
+	ep := s.add(16)
+	s.run(90 * time.Second)
+	for _, f := range ep.Flows {
+		if f.invalid != ValidFlow {
+			t.Fatalf("%s invalid (%s) from stray copies of its own SYNs", f.Name(), f.invalid)
+		}
+	}
+}
+
+// A sequence number rewritten on this host is caught: the probe's own SYN
+// never shows up, another one of its 4-tuple does.
+func TestSeqRewriteDetected(t *testing.T) {
+	p := linear(3, time.Millisecond)
+	s := newSim(t, simpleCfg(), func(*Flow, Mono) *simPath { return p })
+	var bad *Flow
+	s.txRewrite = func(f *Flow) uint32 {
+		if f == bad {
+			return 0x1000
+		}
+		return 0
+	}
+	ep := s.add(8)
+	s.run(20 * time.Second)
+	bad = monitored(ep)[0]
+	s.run(20 * time.Second)
+	if bad.invalid != InvalidSeqRewrite {
+		t.Fatalf("rewritten port: %s", bad.invalid)
+	}
+	for _, f := range monitored(ep)[1:] {
+		if f.invalid != ValidFlow {
+			t.Fatalf("%s: %s", f.Name(), f.invalid)
+		}
 	}
 }

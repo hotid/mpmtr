@@ -3,6 +3,7 @@ package ui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hotid/mpmtr/internal/core"
 	"github.com/hotid/mpmtr/internal/report"
@@ -155,9 +156,10 @@ func TestSortServers(t *testing.T) {
 			t.Errorf("by %s: %s, want %s", name, got, want)
 		}
 	}
-	// every column but STATE is a word of the list's header
+	// every column but STATE is a word of the list's header (BOOT of the
+	// header with --boot-time)
 	for _, c := range srvCols {
-		if c.name != "STATE" && !strings.Contains(markCol(report.ServerHeader, c.name), "\x1b[0;7m"+c.name) {
+		if c.name != "STATE" && !strings.Contains(markCol(report.ServerHeaderFor(nil, true), c.name), "\x1b[0;7m"+c.name) {
 			t.Errorf("column %q is not a word of the server header", c.name)
 		}
 	}
@@ -170,6 +172,19 @@ func TestSortServers(t *testing.T) {
 	u.key([]byte("\x1b[D"))
 	if srvCols[u.srvSort].name != "STATE" || u.serverList()[u.srvSel].Name != "S10" {
 		t.Errorf("left twice wraps to the last column: %s, selected %s", srvCols[u.srvSort].name, u.serverList()[u.srvSel].Name)
+	}
+	// With --boot-time the BOOT column sorts the latest boot first and is
+	// reached from SERVER; without it the key passes over it (above).
+	boot := func(d int) *time.Time { b := time.Date(2026, 11, d, 0, 0, 0, 0, time.UTC); return &b }
+	sv := u.last.Endpoints[0].Anycast.Servers
+	sv[0].Boot, sv[1].Boot, sv[2].Boot, sv[3].Boot = boot(3), boot(20), boot(9), boot(1)
+	u.srvSort = 0
+	u.key([]byte("s"))
+	if srvCols[u.srvSort].name != "BOOT" {
+		t.Fatalf("s from SERVER with --boot-time: %s", srvCols[u.srvSort].name)
+	}
+	if got := order(); got != "S2 S3 S10 S1" {
+		t.Errorf("by BOOT: %s, want S2 S3 S10 S1", got)
 	}
 	if u.sortBy != 0 {
 		t.Error("sorting the servers changed the flow table's order")

@@ -272,6 +272,21 @@ of one SYN per port) and measure every server through its own port.
 See
 .BR "ANYCAST SERVERS" .
 .TP
+.B \-\-boot\-time
+With
+.BR \-\-anycast :
+show each server's boot time, read off its TCP timestamp clock, in the
+.B BOOT
+column of the server list, which sorts by it like by its other columns
+(latest boot first), and as
+.B ts_boot
+in JSON, to tell which host a server is:
+.BR "uptime \-s" .
+See
+.B Boot time
+under
+.BR "ANYCAST SERVERS" .
+.TP
 .BI \-\-app " \(dqNAME [ARGS]\(dq"
 Application check of every measured server by the plugin
 .BI mpmtr\-app\- NAME
@@ -427,6 +442,11 @@ Print the option summary.
 .TP
 .B \-\-version
 Print the version.
+.TP
+.B \-\-utc
+Show every time in UTC: the screen, the reports, the events, JSON and the
+boot times of
+.BR \-\-boot\-time .
 .SH THE LIVE SCREEN
 Without
 .B \-r
@@ -454,7 +474,14 @@ Quit.
 Pause the screen; measuring continues.
 .TP
 .B r
-Reset the statistics: a new measurement epoch with a fresh warmup.
+Reset the counters on the screen: Snt, Loss%, the round-trip times of the
+hop and DST rows, the flow table and the measurer line start from zero.
+The routes, the tree and the verdicts go on (they are judged on their own
+5-minute windows): nothing is traced again and no warmup starts.
+.TP
+.B R
+Full reset: a new measurement epoch. The counters, the windows, the verdicts
+and the route observations start over, with a fresh warmup.
 .TP
 .B d
 Next view: route tree, flow table, one flow, servers (with
@@ -470,6 +497,12 @@ One flow: focus. This port's whole route is traced every interval, so its
 hop rows are fresh; the hop refresh of the other ports waits meanwhile
 (their TCP measurements go on, their hop rows turn
 .BR stale ).
+When the route's end is not known (the destination does not answer), the
+routers that answered on the port are traced every interval and the silent
+TTLs past them, up to the refresh limit, one per interval in turn.
+A trace never goes out while the port's own end-to-end probe is in flight,
+so a DOWN port, whose probes wait their whole timeout, is traced in the
+slots it gives to its trace: about every second interval.
 Leaving the view turns focus off.
 .TP
 .BR "\(ua \(da" ", " "j k"
@@ -916,6 +949,32 @@ The price: the timestamp then shows the machine's clock as it is, so anyone
 can read how long the machine has been up.
 Hence a setting for a diagnosis, not for good.
 .RE
+.TP
+.B Boot time
+With
+.B \-\-boot\-time
+the server list shows when each server's clock read zero, to the second:
+its boot time where the server sends the clock without an offset
+.RB ( tcp_timestamps=2 ,
+above, or Linux before 4.10, which has no offset), to compare with
+.B uptime \-s
+on the hosts.
+With the default random offset the time means nothing but that server.
+The clock wraps every 2^32 ticks, 49.7 days at 1000 Hz (milliseconds since
+boot, Linux 4.13 and later) and 199 days at 250 Hz (jiffies, which start 300
+seconds before zero): the time shown is the latest boot time the clock can
+mean, and a machine up longer booted a whole period (or several) earlier.
+It is accurate to about half a second.
+The real boot time is the one shown minus k whole periods; JSON gives the
+period as
+.B ts_wrap_s
+for a script that matches it with
+.BR "uptime \-s" .
+The time is in the time zone of the host that runs
+.BR mpmtr ;
+with
+.B \-\-utc
+in UTC, as the servers' own clocks often are.
 .SH APPLICATION CHECKS
 TCP tells whether a server accepts connections; a plugin can tell whether it
 actually works.

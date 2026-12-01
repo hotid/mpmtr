@@ -55,10 +55,17 @@ type simNet struct {
 	rng    *rand.Rand
 	q      dheap
 
-	path      func(f *Flow, now Mono) *simPath
-	sendErr   func(f *Flow) bool
-	dropsFn   func(now Mono) uint64 // capture drops per watermark
-	noTxCap   func(f *Flow) bool
+	path    func(f *Flow, now Mono) *simPath
+	sendErr func(f *Flow) bool
+	dropsFn func(now Mono) uint64 // capture drops per watermark
+	noTxCap func(f *Flow) bool
+	// dupPrev: a stray copy of the port's previous SYN (captured again on a
+	// bond's lower interface) arrives just before this one, whose own copy
+	// comes txLag later.
+	dupPrev   func(f *Flow) bool
+	txLag     Mono
+	prevTx    map[*Flow]wire.Packet
+	txRewrite func(f *Flow) uint32 // != 0: the SYN leaves with this added to its sequence number
 	onSend    func(f *Flow, ttl uint8)
 	serverTS  func(f *Flow, rt int64) uint32           // anycast: TSval of the server a port reaches
 	appFn     func(f *Flow) (AppResult, time.Duration) // application check outcome and duration
@@ -117,9 +124,22 @@ func (s *simNet) Send(f *Flow, seq uint32, ttl uint8, ipid uint16) error {
 		s.sentHop++
 	}
 	src, dst := f.Tmpl.Src, f.Tmpl.Dst
+	if s.txRewrite != nil {
+		seq += s.txRewrite(f)
+	}
 	if s.noTxCap == nil || !s.noTxCap(f) {
-		s.deliver(s.now, wire.Packet{Kind: wire.KindTCP, Outgoing: true, IfIndex: int32(f.IfIndex), Src: src, Dst: dst,
-			SPort: f.Tmpl.SPort, DPort: f.Tmpl.DPort, Seq: seq, Flags: wire.SYN, IPID: ipid})
+		tx := wire.Packet{Kind: wire.KindTCP, Outgoing: true, IfIndex: int32(f.IfIndex), Src: src, Dst: dst,
+			SPort: f.Tmpl.SPort, DPort: f.Tmpl.DPort, Seq: seq, Flags: wire.SYN, IPID: ipid}
+		if s.dupPrev != nil && s.dupPrev(f) {
+			if old, ok := s.prevTx[f]; ok {
+				s.deliver(s.now, old)
+			}
+			if s.prevTx == nil {
+				s.prevTx = map[*Flow]wire.Packet{}
+			}
+			s.prevTx[f] = tx
+		}
+		s.deliver(s.now+s.txLag, tx)
 	}
 	p := s.path(f, s.now)
 	if p == nil {

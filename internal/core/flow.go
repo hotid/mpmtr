@@ -233,6 +233,22 @@ type rttState struct {
 	jit      stats.Jitter
 	baseline baseline
 	bmed     [4]bucketMed // medians of recent completed buckets
+	// hidden is how many of the oldest ring samples the screen's numbers
+	// leave out since the counters were last reset (ResetCounters): the
+	// evaluation still reads the whole ring.
+	hidden int
+}
+
+// shown calls fn on the ring samples the screen's numbers count, oldest
+// first: those since the counters were last reset.
+func (r *rttState) shown(fn func(rttSample)) {
+	i := 0
+	r.ring.Do(func(s rttSample) {
+		if i >= r.hidden {
+			fn(s)
+		}
+		i++
+	})
 }
 
 // bucketMed caches the RTT median of one completed 10 s bucket, so that
@@ -246,7 +262,11 @@ type bucketMed struct {
 }
 
 func (r *rttState) add(us uint32, bn int64) {
+	before := r.ring.Len()
 	r.ring.Add(rttSample{us: us, bn: int32(bn)})
+	if r.hidden > 0 && r.ring.Len() == before { // full: the oldest sample, a hidden one, is gone
+		r.hidden--
+	}
 	if r.n == 0 || us < r.min {
 		r.min = us
 	}
@@ -310,11 +330,15 @@ type Flow struct {
 	Role    Role
 	key     tupleKey
 
-	active    *Probe
-	burst     int // parallel discovery hop probes in flight
-	pending   int // probes sent and not finalized yet (all classes)
-	recent    [recentProbe]probeRec
-	recentPos int
+	active  *Probe
+	burst   int // parallel discovery hop probes in flight
+	pending int // probes sent and not finalized yet (all classes)
+	// seqSuspect: a SYN of this port's 4-tuple with an unknown sequence
+	// number went out while this probe (id) was active and its own SYN had
+	// not been seen yet. Rewriting is proven only if that SYN is never seen.
+	seqSuspect uint64
+	recent     [recentProbe]probeRec
+	recentPos  int
 
 	// E2E scheduling
 	phase       Mono
@@ -372,6 +396,7 @@ type Flow struct {
 	hopTTL      TTL
 	hopLastSent Mono
 	focusAt     Mono             // when the last full trace of this port in focus began
+	focusTail   TTL              // focus, length unknown: the next silent TTL past the parallel part (0: the first)
 	hopAt       Mono             // last hop probe sent (any class)
 	ttlNoted    ttlSet           // TTLs where this port's answer is counted for the endpoint
 	ttlQuiet    ttlSet           // TTLs this port is counted as having found silent

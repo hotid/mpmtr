@@ -176,6 +176,10 @@ type Config struct {
 	// their TCP timestamp clocks, find the ports that reach each of them,
 	// and measure every server.
 	Anycast bool
+	// BootTime: each server's boot time, read off its TCP timestamp clock,
+	// goes into the snapshot (true only where the servers send their clock
+	// without an offset: net.ipv4.tcp_timestamps=2).
+	BootTime bool
 
 	// App: an application check plugin runs every AppInterval on each
 	// measured port, over a real TCP connection from that port (Transport

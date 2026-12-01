@@ -305,19 +305,25 @@ func (c *Core) tryBurst(f *Flow, ht Mono) (hopResult, bool) {
 		// destination, and a shorter sibling route must not cut it.
 		d := f.EP.minDist()
 		if sw.focus {
-			d = f.route.distance
+			d = c.focusBurstEnd(f)
 		}
-		if d == 0 && f.EP.distHint >= 5 {
+		if d == 0 && !sw.focus && f.EP.distHint >= 5 {
 			// No traced length yet: stay 2 TTLs below the length estimated
 			// from the destination's reply TTL (reverse path may differ).
 			d = f.EP.distHint - 2
 		}
 		if d == 0 {
+			if sw.focus {
+				c.focusTail(f, sw, sw.ttl) // no router known: all of it in turn
+			}
 			return 0, false // nothing known: TTLs could reach the destination
 		}
 		end := min(d, sw.limit+1, TTL(len(sw.bDone)))
 		if end-sw.ttl < 2 {
 			sw.burstDone = true
+			if sw.focus {
+				c.focusTail(f, sw, sw.ttl)
+			}
 			return 0, false
 		}
 		sw.burstLo, sw.burstEnd = sw.ttl, end
@@ -405,6 +411,8 @@ func (c *Core) burstStep(f *Flow, p *Probe) {
 	sw.ttl = sw.burstEnd
 	if sw.bDest > 0 {
 		sw.ttl = sw.bDest // shorter path: confirm the destination serially
+	} else if sw.focus {
+		c.focusTail(f, sw, sw.burstEnd) // the TTLs past it go one per interval, in turn
 	}
 	sw.burstEnd, sw.burstDone = 0, true
 	sw.tries, sw.other = 0, 0
@@ -698,6 +706,10 @@ func (c *Core) gcResp() {
 }
 
 func (c *Core) tryHop(f *Flow) hopResult {
+	// Nothing goes out on a port while its E2E probe is in flight: a SYN of
+	// the same 4-tuple with a later sequence number re-initializes the
+	// conntrack entry of a NAT or firewall on the way, which then drops the
+	// E2E probe's SYN/ACK as INVALID — a loss the measurer would make.
 	if f.active != nil || f.burst > 0 || f.appWant {
 		return hopNoWork
 	}
@@ -714,11 +726,10 @@ func (c *Core) tryHop(f *Flow) hopResult {
 	}
 	ht := c.cfgDur(c.cfg.HopTimeout)
 	focus := f.sw != nil && f.sw.focus
-	// The parallel pass of a focus trace is not held back by the E2E slot:
-	// its burst probes never reach the destination and take no active slot
-	// (see sendProbe), so they cannot delay the end-to-end probe. Falling
-	// through to the serial refresh below would instead crawl one TTL per
-	// interval, which is what the focus exists to avoid.
+	// The parallel pass of a focus trace is not held back for the next E2E
+	// slot: its probes stop at routers and are done within the hop timeout.
+	// Falling through to the serial refresh below would instead crawl one
+	// TTL per interval, which is what the focus exists to avoid.
 	room := !(f.Role.Monitored() && !c.cfg.ReportCountReached(f) && f.nextE2E-c.now-Mono(2*time.Millisecond) < ht)
 	if (cl == ClassDiscovery && room) || focus {
 		if r, ok := c.tryBurst(f, ht); ok {
@@ -769,11 +780,14 @@ func (c *Core) tryHop(f *Flow) hopResult {
 		rb.tb.Take(int64(c.now))
 	}
 	f.EP.hopBucket.Take(int64(c.now))
-	if cl == ClassRefresh {
+	if cl == ClassRefresh && !focus {
 		f.hopLastSent = c.now
 		f.hopTTL = ttl%c.refreshLimit(f) + 1
 	}
 	c.send(f, cl, ttl, ht)
+	if focus && f.sw != nil && f.sw.burstDone {
+		c.focusTailStep(f, f.sw) // one TTL of the tail per trace; its answer is recorded whenever it comes
+	}
 	return hopSent
 }
 
