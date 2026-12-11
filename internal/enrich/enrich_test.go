@@ -1,11 +1,11 @@
 package enrich
 
 import (
-	"bufio"
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -18,88 +18,134 @@ import (
 	"time"
 )
 
-// fakeWhois answers like whois.cymru.com in bulk verbose mode and records
-// the addresses it was asked about.
-func fakeWhois(t *testing.T, db map[string]string) (string, func() []string) {
+// asnTSV is an ip2asn table: "first last AS country name" per line.
+const asnTSV = "1.0.0.0\t1.0.0.255\t13335\tUS\tCLOUDFLARENET - Cloudflare, Inc.\n" +
+	"1.0.1.0\t1.0.3.255\t0\tNone\tNot routed\n" +
+	"8.0.0.0\t8.8.7.255\t3356\tUS\tLEVEL3 - Level 3 Parent, LLC\n" +
+	"8.8.8.0\t8.8.8.255\t15169\tUS\tGOOGLE - Google LLC\n" +
+	"9.9.9.0\t9.9.9.255\t19281\tUS\tQUAD9-AS-1 - Quad9\n" +
+	"185.1.0.0\t185.1.0.255\t9002\tGB\tRETN-AS RETN Limited\n" +
+	"2001:4860::\t2001:4860:1024:ffff:ffff:ffff:ffff:ffff\t15169\tUS\tGOOGLE - Google LLC\n" +
+	"2001:4860:1025::\t2001:4860:1025:ffff:ffff:ffff:ffff:ffff\t32381\tUS\tGOOGLE CLOUD NETWORKING - Google Access LLC\n"
+
+func gzipped(t *testing.T, s string) []byte {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	var mu sync.Mutex
-	var asked []string
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				sc := bufio.NewScanner(c)
-				fmt.Fprintln(c, "Bulk mode; whois.cymru.com [2026-11-24 10:17:51 +0000]")
-				for sc.Scan() {
-					q := strings.TrimSpace(sc.Text())
-					if q == "begin" || q == "verbose" {
-						continue
-					}
-					if q == "end" {
-						return
-					}
-					mu.Lock()
-					asked = append(asked, q)
-					mu.Unlock()
-					if line, ok := db[q]; ok {
-						fmt.Fprintln(c, line)
-					} else {
-						fmt.Fprintf(c, "NA      | %-16s | NA                  |    | other    |            | NA\n", q)
-					}
-				}
-			}(c)
-		}
-	}()
-	return l.Addr().String(), func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]string(nil), asked...)
-	}
+	var b bytes.Buffer
+	w := gzip.NewWriter(&b)
+	w.Write([]byte(s))
+	w.Close()
+	return b.Bytes()
 }
 
-func TestASNWhoisBulk(t *testing.T) {
-	srv, asked := fakeWhois(t, map[string]string{
-		"8.8.8.8":              "15169   | 8.8.8.8          | 8.8.8.0/24          | US | arin     | 2023-12-28 | GOOGLE - Google LLC, US",
-		"2001:4860:4860::8888": "15169   | 2001:4860:4860::8888                     | 2001:4860::/32      | US | arin     | 2005-03-14 | GOOGLE - Google LLC, US",
-	})
-	e, err := New(Options{ASN: true, Whois: srv})
+// asnServer serves the table and counts the downloads; fail makes it
+// answer 403 like a proxy that refuses.
+func asnServer(t *testing.T, body []byte) (url string, gets *atomic.Int32, fail *atomic.Bool) {
+	t.Helper()
+	gets, fail = &atomic.Int32{}, &atomic.Bool{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		if fail.Load() {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+	return ts.URL + "/ip2asn-combined.tsv.gz", gets, fail
+}
+
+// --asn looks the hops up in the downloaded table: the AS of the most
+// specific range, IPv4 and IPv6, nothing for unrouted, private, shared or
+// documentation addresses. The table is cached and not downloaded again
+// while it is fresh.
+func TestASNTable(t *testing.T) {
+	url, gets, _ := asnServer(t, gzipped(t, asnTSV))
+	dir := t.TempDir()
+	var warns []string
+	var mu sync.Mutex
+	warn := func(s string) { mu.Lock(); warns = append(warns, s); mu.Unlock() }
+	e, err := New(Options{ASN: true, ASNTable: url, CacheDir: dir, Warn: warn})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	for _, ip := range []string{"8.8.8.8", "2001:4860:4860::8888", "1.1.1.1", "10.1.2.3", "100.64.0.1", "192.168.10.1", "fe80::1", "198.51.100.7"} {
-		e.Note(netip.MustParseAddr(ip))
+	e.Settle(5 * time.Second)
+	for ip, want := range map[string]string{
+		"8.8.8.8": "AS15169 GOOGLE", "8.8.4.4": "AS3356 LEVEL3", "9.9.9.9": "AS19281 QUAD9-AS-1",
+		"2001:4860:1000::8888": "AS15169 GOOGLE", "8.0.0.1": "AS3356 LEVEL3", "185.1.0.9": "AS9002 RETN-AS", "2001:4860:1025::1": "AS32381 GOOGLE CLOUD NETWORKING",
+		"1.0.2.1": "", "1.0.0.1": "AS13335 CLOUDFLARENET", "10.1.2.3": "", "100.64.0.1": "",
+		"192.168.10.1": "", "fe80::1": "", "198.51.100.7": "", "2001:db8::1": "", "::ffff:8.8.8.8": "AS15169 GOOGLE",
+	} {
+		if n := e.Note(netip.MustParseAddr(ip)); n != want {
+			t.Errorf("%s: note %q, want %q", ip, n, want)
+		}
 	}
+	for ip, want := range map[string]string{"8.8.8.8": "8.8.8.0/24", "8.8.4.4": "8.8.0.0/21", "8.0.0.1": "8.0.0.0/13", "2001:4860:1000::8888": "2001:4860:1000::/43"} {
+		if in := e.All()[netip.MustParseAddr(ip)]; in.Prefix != want {
+			t.Errorf("%s: prefix %q, want %q", ip, in.Prefix, want)
+		}
+	}
+	if in := e.All()[netip.MustParseAddr("8.8.8.8")]; in.ASName != "GOOGLE - Google LLC" {
+		t.Errorf("info %+v", in)
+	}
+	if in := e.All()[netip.MustParseAddr("185.1.0.9")]; in.ASName != "RETN-AS - RETN Limited" {
+		t.Errorf("a RIPE name: info %+v", in)
+	}
+	if len(warns) != 0 {
+		t.Errorf("warnings %q", warns)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, asnFile)); err != nil || fi.Size() == 0 {
+		t.Fatalf("not cached: %v", err)
+	}
+	e2, _ := New(Options{ASN: true, ASNTable: url, CacheDir: dir})
+	defer e2.Close()
+	e2.Settle(5 * time.Second)
+	if n := e2.Note(netip.MustParseAddr("8.8.8.8")); n != "AS15169 GOOGLE" || gets.Load() != 1 {
+		t.Fatalf("from the cache: note %q, %d downloads", n, gets.Load())
+	}
+}
+
+// A table that cannot be downloaded falls back to a stale cached copy and
+// says so; without any copy, hops go without an AS and that is said too.
+func TestASNTableDownloadFails(t *testing.T) {
+	url, gets, fail := asnServer(t, gzipped(t, asnTSV))
+	fail.Store(true)
+	dir := t.TempDir()
+	var msg atomic.Value
+	e, _ := New(Options{ASN: true, ASNTable: url, CacheDir: dir, Warn: func(s string) { msg.Store(s) }})
+	e.Settle(5 * time.Second)
+	e.Close()
+	if m, _ := msg.Load().(string); !strings.Contains(m, "HTTP 403 Forbidden: hops are shown without their AS") {
+		t.Fatalf("warning %q", m)
+	}
+	if n := e.Note(netip.MustParseAddr("8.8.8.8")); n != "" {
+		t.Fatalf("note %q without a table", n)
+	}
+	// a stale copy is used when the download fails
+	p := filepath.Join(dir, asnFile)
+	if err := os.WriteFile(p, gzipped(t, asnTSV), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	os.Chtimes(p, old, old)
+	e, _ = New(Options{ASN: true, ASNTable: url, CacheDir: dir, Warn: func(s string) { msg.Store(s) }})
+	defer e.Close()
 	e.Settle(5 * time.Second)
 	if n := e.Note(netip.MustParseAddr("8.8.8.8")); n != "AS15169 GOOGLE" {
-		t.Fatalf("note %q", n)
+		t.Fatalf("stale copy not used: note %q", n)
 	}
-	if n := e.Note(netip.MustParseAddr("2001:4860:4860::8888")); n != "AS15169 GOOGLE" {
-		t.Fatalf("v6 note %q", n)
+	if m := msg.Load().(string); !strings.Contains(m, "using the table from "+old.Format("2006-01-02")) || gets.Load() != 2 {
+		t.Fatalf("warning %q, %d downloads", m, gets.Load())
 	}
-	if n := e.Note(netip.MustParseAddr("1.1.1.1")); n != "" {
-		t.Fatalf("unannounced address noted %q", n)
-	}
-	got := strings.Join(asked(), ",")
-	if got != "8.8.8.8,2001:4860:4860::8888,1.1.1.1" {
-		t.Fatalf("whois was asked about %s (private/shared/documentation addresses must never be sent)", got)
-	}
-	if in := e.All()[netip.MustParseAddr("8.8.8.8")]; in.Prefix != "8.8.8.0/24" || in.ASName != "GOOGLE - Google LLC, US" {
-		t.Fatalf("info %+v", in)
-	}
-	e.Note(netip.MustParseAddr("8.8.8.8"))
-	e.Settle(time.Second)
-	if len(asked()) != 3 {
-		t.Fatal("an address was looked up twice")
+	// garbage instead of a table is not cached
+	fail.Store(false)
+	url2, _, _ := asnServer(t, []byte("<html>blocked</html>"))
+	os.Remove(p)
+	e3, _ := New(Options{ASN: true, ASNTable: url2, CacheDir: dir, Warn: func(s string) {}})
+	defer e3.Close()
+	e3.Settle(5 * time.Second)
+	if _, err := os.Stat(p); err == nil {
+		t.Fatal("a page that is not a table was cached")
 	}
 }
 

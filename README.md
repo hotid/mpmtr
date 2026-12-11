@@ -253,8 +253,9 @@ TTL   HOST                                      Loss%  Snt    Last     Med     P
   metrics.
 * **Hop annotations** (off by default) name the hop's network at the end of
   FLAGS, where it changes along the route.
-  * **`--asn`** — the origin AS (`AS15169 GOOGLE`, Team Cymru bulk whois
-    over unencrypted TCP 43; only public addresses are sent).
+  * **`--asn`** — the origin AS (`AS15169 GOOGLE`) from the IP-to-ASN table
+    of iptoasn.com, about 11 MB, downloaded once a day and cached in
+    `~/.cache/mpmtr`; hops are looked up locally.
   * **`--ix`** — an Internet exchange LAN and the IX member whose router
     has the address (`IX:LINX LON1 member AS15169 Google LLC`; PeeringDB
     prefixes and member addresses, cached for a day in `~/.cache/mpmtr`).
@@ -452,10 +453,9 @@ use only programs you trust. Both are described in
   both directions is not affected: no repeats arrive.
 * Bound-only port reservation protects against autobind and other binds, not
   against a privileged process that sends raw packets with the same ports.
-* Lookups send hop addresses out: `--dns` asks the system resolver for the
-  hops' names, `--asn` sends the public hop addresses to Team Cymru in clear
-  text (TCP 43). Both are off by default; private, shared and reserved
-  addresses are never sent to whois.
+* `--dns` sends hop addresses out: it asks the system resolver for the
+  hops' names (off by default). `--asn` and `--ix` download whole tables
+  and send nothing about the hops.
 * `--ix` depends on PeeringDB, which throttles anonymous clients: several
   first downloads in a short time (several hosts behind one address, a
   cleared cache) can be refused for up to an hour. Until then IX hops are not

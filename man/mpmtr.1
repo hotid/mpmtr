@@ -95,8 +95,10 @@ capability (see
 .BR PERMISSIONS ).
 It changes no sysctl and writes no files except those named on the command
 line and the
+.B \-\-asn
+and
 .B \-\-ix
-cache in
+caches in
 .IR ~/.cache/mpmtr .
 .SH TARGETS
 A target is a host name, an IPv4 address or an IPv6 address, optionally with
@@ -346,13 +348,18 @@ All sources are off by default.
 .B \-\-asn
 The origin AS of the hop address, e.g.
 .BR "AS15169 GOOGLE" ,
-from the Team Cymru bulk whois
-.RB ( whois.cymru.com ,
-TCP port 43, one query per batch of new hops). This sends the public hop
-addresses to that service; private, shared (CGNAT), link-local,
-documentation and reserved addresses are never sent.
-The connection is unencrypted: anyone on the path sees the addresses
-queried.
+from the IP-to-ASN table of iptoasn.com (built from the BGP tables of route
+collectors; IPv4 and IPv6, about 11 MB compressed), downloaded over HTTPS
+once a day and cached in
+.IR ~/.cache/mpmtr/ip2asn.tsv.gz .
+Hops are looked up in memory: no hop address is sent anywhere, and the
+answer is there as soon as the table is loaded (seconds on the first run).
+When the download fails an older cached copy is used, and the warning says
+from which day. The JSON
+.B prefix
+is the largest CIDR block around the address that the table gives to that
+AS. Private, shared (CGNAT), link-local, documentation and reserved
+addresses get no AS.
 .TP
 .B \-\-ix
 .BI IX: name
@@ -1136,28 +1143,12 @@ multiple of the page size and of 2048, at most 64 MiB; there may be 1 to
 error.
 .TP
 .BR http_proxy ", " https_proxy ", " no_proxy
-Proxies for the outbound requests of the hop annotations. The PeeringDB
-lists of
-.B --ix
-are fetched over HTTP through them; the whois of
+Proxies for the downloads of the hop annotations (the IP-to-ASN table of
 .B --asn
-is TCP port 43, not HTTP, so its connection is tunnelled through the proxy
-with
-.BR CONNECT .
-A host that reaches the Internet only through a proxy sets at least one of
-.B http_proxy
-and
-.BR https_proxy :
-the tunnel takes its proxy from
-.B https_proxy
-first (as Go's
-.B net/http
-does), then from
-.BR http_proxy .
-.B no_proxy
-exempts hosts and domains as usual. For whois only a
-.B http://
-proxy is supported.
+and the PeeringDB lists of
+.BR --ix ),
+fetched over HTTPS through them as usual (Go's
+.BR net/http ).
 .SH EXAMPLES
 Live screen, like
 .BR mtr :

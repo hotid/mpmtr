@@ -189,6 +189,7 @@ type UI struct {
 	view    int
 	ep      core.EndpointID
 	sel     int
+	selPort wire.Port // the port of the selected flow: a new snapshot keeps it selected
 	sortBy  int
 	srvSort int // column of the server list it is sorted by
 	paused  bool
@@ -355,7 +356,7 @@ func Run(ctx context.Context, rt *app.Runtime, out *os.File, version string) err
 			return nil
 		case s := <-snaps:
 			loading = false
-			u.last = s
+			u.setSnapshot(s)
 			draw()
 		case <-tick.C:
 			if u.paused {
@@ -523,6 +524,7 @@ func (u *UI) syncFocus() {
 
 func (u *UI) key(k []byte) (quit bool) {
 	defer u.syncFocus()
+	defer u.keepSel() // before syncFocus: focus follows the selected port
 	s := string(k)
 	switch {
 	case u.help && s == "\x1b":
@@ -684,6 +686,44 @@ func (u *UI) key(k []byte) (quit bool) {
 }
 
 func (u *UI) flash(m string) { u.msg, u.msgAt = m, time.Now() }
+
+// flowsShown is the current endpoint's flows in the order of the table.
+func (u *UI) flowsShown() []core.FlowSnap {
+	if u.last == nil || int(u.ep) >= len(u.last.Endpoints) {
+		return nil
+	}
+	return u.sorted(u.last.Endpoints[u.ep])
+}
+
+// keepSel remembers the port of the flow the selection is on after a key
+// moved it.
+func (u *UI) keepSel() {
+	fl := u.flowsShown()
+	if len(fl) == 0 {
+		u.selPort = 0
+		return
+	}
+	u.sel = min(max(u.sel, 0), len(fl)-1)
+	u.selPort = fl[u.sel].SPort
+}
+
+// setSnapshot takes a new snapshot. The selection stays on its port, not on
+// its row: the order of the flows changes as their numbers do (a sorted
+// column) and as ports join or leave, and the single-flow view would show
+// another flow every second. A port that is gone leaves the selection on
+// the row it had.
+func (u *UI) setSnapshot(s *core.Snapshot) {
+	u.last = s
+	if u.selPort != 0 {
+		for i, f := range u.flowsShown() {
+			if f.SPort == u.selPort {
+				u.sel = i
+				return
+			}
+		}
+	}
+	u.keepSel()
+}
 
 func (u *UI) sorted(e core.EPSnap) []core.FlowSnap {
 	fl := append([]core.FlowSnap(nil), e.Flows...)

@@ -70,7 +70,7 @@ at the application level through a plugin (see **APPLICATION CHECKS**).
 
 **mpmtr** needs the **CAP_NET_RAW** capability (see **PERMISSIONS**). It
 changes no sysctl and writes no files except those named on the command
-line and the **--ix** cache in *~/.cache/mpmtr*.
+line and the **--asn** and **--ix** caches in *~/.cache/mpmtr*.
 
 # TARGETS
 
@@ -264,12 +264,16 @@ along the route (a hop in the same network as the one above it shows
 nothing). All sources are off by default.
 
 **--asn**  
-The origin AS of the hop address, e.g. **AS15169 GOOGLE**, from the Team
-Cymru bulk whois (**whois.cymru.com**, TCP port 43, one query per batch
-of new hops). This sends the public hop addresses to that service;
-private, shared (CGNAT), link-local, documentation and reserved
-addresses are never sent. The connection is unencrypted: anyone on the
-path sees the addresses queried.
+The origin AS of the hop address, e.g. **AS15169 GOOGLE**, from the
+IP-to-ASN table of iptoasn.com (built from the BGP tables of route
+collectors; IPv4 and IPv6, about 11 MB compressed), downloaded over
+HTTPS once a day and cached in *~/.cache/mpmtr/ip2asn.tsv.gz*. Hops are
+looked up in memory: no hop address is sent anywhere, and the answer is
+there as soon as the table is loaded (seconds on the first run). When
+the download fails an older cached copy is used, and the warning says
+from which day. The JSON **prefix** is the largest CIDR block around the
+address that the table gives to that AS. Private, shared (CGNAT),
+link-local, documentation and reserved addresses get no AS.
 
 **--ix**  
 <b>IX:</b><i>name</i> on a hop whose address is on an Internet exchange
@@ -865,15 +869,9 @@ multiple of the page size and of 2048, at most 64 MiB; there may be 1 to
 error.
 
 **http_proxy**, **https_proxy**, **no_proxy**  
-Proxies for the outbound requests of the hop annotations. The PeeringDB
-lists of **--ix** are fetched over HTTP through them; the whois of
-**--asn** is TCP port 43, not HTTP, so its connection is tunnelled
-through the proxy with **CONNECT**. A host that reaches the Internet
-only through a proxy sets at least one of **http_proxy** and
-**https_proxy**: the tunnel takes its proxy from **https_proxy** first
-(as Go's **net/http** does), then from **http_proxy**. **no_proxy**
-exempts hosts and domains as usual. For whois only a **http://** proxy
-is supported.
+Proxies for the downloads of the hop annotations (the IP-to-ASN table of
+**--asn** and the PeeringDB lists of **--ix**), fetched over HTTPS
+through them as usual (Go's **net/http**).
 
 # EXAMPLES
 

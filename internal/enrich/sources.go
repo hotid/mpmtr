@@ -1,8 +1,6 @@
 package enrich
 
 import (
-	"bufio"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,115 +20,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// asnWorker sends the queued addresses to the Team Cymru whois in bulk:
-// one TCP connection per batch, "begin / verbose / addresses / end".
-func (e *Enricher) asnWorker() {
-	t := time.NewTicker(time.Second)
-	defer t.Stop()
-	tries := map[netip.Addr]int{}
-	for {
-		select {
-		case <-e.stop:
-			return
-		case <-e.kick:
-			time.Sleep(200 * time.Millisecond) // let a trace's hops gather into one batch
-		case <-t.C:
-		}
-		e.mu.Lock()
-		n := min(len(e.asnQ), 500)
-		batch := append([]netip.Addr(nil), e.asnQ[:n]...)
-		e.asnQ = e.asnQ[n:]
-		if n > 0 {
-			e.busy++
-		}
-		e.mu.Unlock()
-		if n == 0 {
-			continue
-		}
-		got, err := whoisBulk(e.opt.Whois, batch)
-		e.mu.Lock()
-		e.busy--
-		for _, a := range batch {
-			if r, ok := got[a]; ok {
-				delete(tries, a)
-				if !e.seen[a] {
-					continue // forgotten while in flight: the map must not grow back
-				}
-				in := e.info[a]
-				in.ASN, in.ASName, in.Prefix = r.ASN, r.ASName, r.Prefix
-				e.info[a] = in
-			} else if err != nil {
-				if !e.seen[a] { // forgotten while in flight
-					delete(tries, a)
-					continue
-				}
-				if tries[a]++; tries[a] < 3 {
-					e.asnQ = append(e.asnQ, a) // retried on a later tick
-				} else {
-					delete(tries, a) // given up: not retried again
-				}
-			}
-		}
-		e.mu.Unlock()
-		if err != nil {
-			e.warnOnce("whois", "asn: "+e.opt.Whois+": "+err.Error())
-		}
-	}
-}
-
-// whoisBulk queries a Team Cymru style bulk whois. Answer lines are
-// "AS | IP | BGP prefix | CC | registry | allocated | AS name"; "NA" in the
-// AS column means the address is not announced.
-func whoisBulk(server string, addrs []netip.Addr) (map[netip.Addr]Info, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	c, err := dialWhois(ctx, server)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-	dl, _ := ctx.Deadline()
-	c.SetDeadline(dl)
-	var b strings.Builder
-	b.WriteString("begin\nverbose\n")
-	for _, a := range addrs {
-		b.WriteString(a.String() + "\n")
-	}
-	b.WriteString("end\n")
-	if _, err := c.Write([]byte(b.String())); err != nil {
-		return nil, err
-	}
-	out := map[netip.Addr]Info{}
-	sc := bufio.NewScanner(c)
-	for sc.Scan() {
-		f := strings.Split(sc.Text(), "|")
-		if len(f) < 7 {
-			continue // the "Bulk mode; ..." banner
-		}
-		for i := range f {
-			f[i] = strings.TrimSpace(f[i])
-		}
-		a, err := netip.ParseAddr(f[1])
-		if err != nil {
-			continue
-		}
-		var in Info
-		if asn, err := strconv.ParseUint(f[0], 10, 32); err == nil {
-			in.ASN, in.Prefix, in.ASName = uint32(asn), f[2], f[6]
-		}
-		out[a.Unmap()] = in // NA: answered, nothing announced
-	}
-	if err := sc.Err(); err != nil && len(out) == 0 {
-		return nil, err
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no answer")
-	}
-	return out, nil
-}
-
-// ixTable holds the IX peering LAN prefixes, longest first, and the
-// addresses the IX members have on those LANs.
 type ixTable struct {
 	mu      sync.Mutex
 	done    bool
@@ -252,11 +141,12 @@ func (e *Enricher) readIXCache() ixCache {
 	return c
 }
 
-// ixCacheMax is the largest cache file read: the real one is a few MB, and
-// a larger file is not a cache mpmtr wrote.
+// ixCacheMax is the largest cache file read: the real ones are a few MB
+// (PeeringDB) and about 11 MB (the IP-to-ASN table), and a larger file is
+// not a cache mpmtr wrote.
 const ixCacheMax = 64 << 20
 
-// readCacheFile reads the PeeringDB cache. A path that is not a small
+// readCacheFile reads a cache file. A path that is not a small
 // regular file is removed and refused: a FIFO there would block the
 // download goroutine forever, and a symlink could lead anywhere (the cache
 // is often read by a root-run mpmtr). The file is opened non-blocking and
@@ -296,17 +186,24 @@ func readCacheFile(p string) ([]byte, error) {
 }
 
 func (e *Enricher) writeIXCache(c ixCache) {
-	path := e.ixCachePath()
+	b, _ := json.Marshal(c)
+	e.writeCache(e.ixCachePath(), b, "ix")
+}
+
+// writeCache replaces the cache file path with b: written to a temporary
+// file next to it and renamed over it, given to the user who ran sudo when
+// the cache is in that user's home. what names the source in warnings
+// ("ix", "asn").
+func (e *Enricher) writeCache(path string, b []byte, what string) {
 	if path == "" {
 		return
 	}
 	// Without a word the cache silently stops being updated (a directory
-	// root owns after sudo, a home directory gone): the user would see
-	// PeeringDB asked again on every run and never know why.
-	fail := func(what string, err error) {
-		e.warnOnce("ix-cache", "ix: cache "+what+": "+err.Error())
+	// root owns after sudo, a home directory gone): the user would see the
+	// data downloaded again on every run and never know why.
+	fail := func(file string, err error) {
+		e.warnOnce(what+"-cache", what+": cache "+file+": "+err.Error())
 	}
-	b, _ := json.Marshal(c)
 	dir := filepath.Dir(path)
 	uid, gid, chown := cacheOwnerOf(dir)
 	var err error
@@ -330,7 +227,7 @@ func (e *Enricher) writeIXCache(c ixCache) {
 	}
 	if chown {
 		if err := f.Chown(uid, gid); err != nil {
-			e.warnOnce("ix-cache-owner", "ix: cache "+tmp+": "+err.Error())
+			e.warnOnce(what+"-cache-owner", what+": cache "+tmp+": "+err.Error())
 		}
 	}
 	_, err = f.Write(b)

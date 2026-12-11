@@ -58,7 +58,7 @@ type Options struct {
 	Stdout        io.Writer
 	AppPath       string   // application-check plugin executable ("" = none)
 	AppArgs       []string // its arguments
-	ASN           bool     // annotate hops with their AS (Team Cymru whois)
+	ASN           bool     // annotate hops with their AS (downloaded IP-to-ASN table)
 	IX            bool     // annotate hops on IX peering LANs (PeeringDB)
 	MMDB          []string // offline GeoIP / ASN databases (.mmdb)
 	HopPlugins    []HopPluginSpec

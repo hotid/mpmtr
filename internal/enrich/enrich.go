@@ -1,5 +1,5 @@
 // Package enrich annotates hop addresses with the network they belong to:
-// the origin AS (Team Cymru whois, or an offline ASN .mmdb), the Internet
+// the origin AS (a downloaded IP-to-ASN table, or an offline ASN .mmdb), the Internet
 // exchange whose peering LAN the address is on together with the IX member
 // network that holds the address there (PeeringDB, cached) and the
 // country/city (an offline GeoIP .mmdb such as MaxMind GeoLite2 or DB-IP
@@ -36,11 +36,11 @@ func (i Info) empty() bool { return i == Info{} }
 
 // Options selects the sources.
 type Options struct {
-	ASN      bool     // Team Cymru whois (sends public hop addresses to it)
+	ASN      bool     // the origin AS from a downloaded IP-to-ASN table (nothing about the hops is sent)
 	IX       bool     // PeeringDB IX peering LAN prefixes and member addresses
 	MMDB     []string // offline .mmdb files: GeoIP (country/city) and/or ASN
 	CacheDir string   // for the PeeringDB data ("" = no cache)
-	Whois    string   // whois server (default whois.cymru.com:43)
+	ASNTable string   // the IP-to-ASN table, ip2asn TSV, gzip (default iptoasn.com's)
 	PDB      string   // PeeringDB API base (default https://www.peeringdb.com/api)
 	Warn     func(string)
 }
@@ -61,9 +61,7 @@ type Enricher struct {
 	// order is the insertion order of seen, to forget the oldest entries
 	// once there are more than addrCap.
 	order []netip.Addr
-	asnQ  []netip.Addr
-	busy  int // whois batches in flight
-	kick  chan struct{}
+	asn   *asnTable
 	ix    *ixTable
 	stop  chan struct{}
 	warn  sync.Map // warnings already given
@@ -71,14 +69,14 @@ type Enricher struct {
 
 // New opens the .mmdb files and starts the background sources.
 func New(o Options) (*Enricher, error) {
-	if o.Whois == "" {
-		o.Whois = "whois.cymru.com:43"
+	if o.ASNTable == "" {
+		o.ASNTable = "https://iptoasn.com/data/ip2asn-combined.tsv.gz"
 	}
 	if o.PDB == "" {
 		o.PDB = "https://www.peeringdb.com/api"
 	}
 	e := &Enricher{opt: o, info: map[netip.Addr]Info{}, seen: map[netip.Addr]bool{},
-		kick: make(chan struct{}, 1), stop: make(chan struct{})}
+		stop: make(chan struct{})}
 	for _, f := range o.MMDB {
 		db, err := maxminddb.Open(f)
 		if err != nil {
@@ -88,7 +86,8 @@ func New(o Options) (*Enricher, error) {
 		e.dbs = append(e.dbs, db)
 	}
 	if o.ASN {
-		go e.asnWorker()
+		e.asn = &asnTable{}
+		go e.loadASN()
 	}
 	if o.IX {
 		e.ix = &ixTable{}
@@ -163,15 +162,13 @@ func (e *Enricher) Lookup(a netip.Addr) (Info, bool) {
 			delete(e.seen, old)
 			delete(e.info, old)
 		}
-		if e.opt.ASN && Public(a) && e.info[a].ASN == 0 {
-			e.asnQ = append(e.asnQ, a)
-			select {
-			case e.kick <- struct{}{}:
-			default:
-			}
-		}
 	}
 	in := e.info[a]
+	if e.asn != nil && in.ASN == 0 && Public(a) {
+		if r, ok := e.asn.find(a); ok {
+			in.ASN, in.ASName, in.Prefix = r.as, r.name, r.prefix
+		}
+	}
 	if e.ix != nil && in.IX == "" {
 		h := e.ix.find(a)
 		in.IX, in.IXMemberASN, in.IXMemberName = h.IX, h.Member.ASN, h.Member.Name
@@ -250,7 +247,7 @@ func (e *Enricher) Note(ip netip.Addr) string {
 	return printable(strings.Join(p, " "))
 }
 
-// printable drops control characters: the names come from whois servers,
+// printable drops control characters: the names come from the DNS,
 // PeeringDB and database files, and go to a terminal.
 func printable(s string) string {
 	return strings.Map(func(r rune) rune {
@@ -296,17 +293,14 @@ func (e *Enricher) All() map[netip.Addr]Info {
 	return out
 }
 
-// Settle waits until the queued lookups are answered (or failed), at most d.
+// Settle waits until the downloaded tables are loaded (or failed), at most d.
 func (e *Enricher) Settle(d time.Duration) {
 	if e == nil {
 		return
 	}
 	end := time.Now().Add(d)
 	for time.Now().Before(end) {
-		e.mu.Lock()
-		idle := len(e.asnQ) == 0 && e.busy == 0
-		e.mu.Unlock()
-		if idle && (e.ix == nil || e.ix.ready()) {
+		if (e.asn == nil || e.asn.ready()) && (e.ix == nil || e.ix.ready()) {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)

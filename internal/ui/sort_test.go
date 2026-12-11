@@ -208,3 +208,47 @@ func TestRowRankAndViewNameOutOfRange(t *testing.T) {
 		t.Errorf("view %d shows as %q, want flows", viewFlows, got)
 	}
 }
+
+// The selection stays on its port when a new snapshot orders the flows
+// differently (a sorted column whose numbers changed, a port that joined
+// before it): the single-flow view keeps showing the same flow, and the
+// arrows move from the flow shown.
+func TestSelectionFollowsPort(t *testing.T) {
+	snap := func(fail1, fail2 float64, extra ...core.FlowSnap) *core.Snapshot {
+		fl := []core.FlowSnap{
+			{Name: "F1", SPort: 20001, State: core.FLoss, W5: core.WinSnap{Valid: 10, FailureRate: rate(fail1)}},
+			{Name: "F2", SPort: 20002, State: core.FLoss, W5: core.WinSnap{Valid: 10, FailureRate: rate(fail2)}},
+			{Name: "F3", SPort: 20003, State: core.FOK, W5: core.WinSnap{Valid: 10, FailureRate: rate(0)}},
+		}
+		return &core.Snapshot{Endpoints: []core.EPSnap{{Flows: append(fl, extra...)}}}
+	}
+	shown := func(u *UI) string { return u.flowsShown()[u.sel].Name }
+	u := &UI{view: viewFlows, folded: map[string]bool{}, backTo: -1}
+	for i, c := range sortCols {
+		if c.name == "STATE" {
+			u.sortBy = i
+		}
+	}
+	u.setSnapshot(snap(0.5, 0.1)) // F1 F2 F3
+	u.key([]byte("\x1b[B"))       // F2
+	u.key([]byte("\r"))
+	if u.view != viewFlow || shown(u) != "F2" {
+		t.Fatalf("view %s, flow %s; want the flow view of F2", viewNames[u.view], shown(u))
+	}
+	u.setSnapshot(snap(0.1, 0.5)) // F2 F1 F3
+	if shown(u) != "F2" {
+		t.Errorf("after the order changed the view shows %s, want F2", shown(u))
+	}
+	u.setSnapshot(snap(0.1, 0.5, core.FlowSnap{Name: "F0", SPort: 20000, State: core.FDown})) // F0 F2 F1 F3
+	if shown(u) != "F2" {
+		t.Errorf("after a port joined before it the view shows %s, want F2", shown(u))
+	}
+	u.key([]byte("\x1b[B"))
+	if shown(u) != "F1" {
+		t.Errorf("down from F2 selected %s, want F1", shown(u))
+	}
+	u.setSnapshot(snap(0.1, 0.5)) // F2 F1 F3: F0 left, F1 is still selected
+	if shown(u) != "F1" {
+		t.Errorf("after a port left the view shows %s, want F1", shown(u))
+	}
+}

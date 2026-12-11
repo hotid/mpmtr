@@ -121,10 +121,9 @@ ADDRESSING
       --no-quote-fallback never match ICMP quotes whose TCP seq differs
 
 HOP ANNOTATIONS           (shown in FLAGS where they change along a route)
-      --asn               origin AS of each hop ("AS15169 GOOGLE"): asks
-                          whois.cymru.com about the public hop addresses
-                          in clear text, TCP 43 (never private, shared or
-                          documentation ones)
+      --asn               origin AS of each hop ("AS15169 GOOGLE") from the
+                          iptoasn.com IP-to-ASN table (11 MB, downloaded
+                          once a day and cached in ~/.cache/mpmtr)
       --ix                "IX:name" on hops on an Internet exchange peering
                           LAN (PeeringDB prefix list, downloaded once a day
                           and cached in ~/.cache/mpmtr)
@@ -165,9 +164,7 @@ INTERACTIVE KEYS
 
 ENVIRONMENT
   http_proxy, https_proxy, no_proxy
-                          proxies for the hop annotations: --ix over HTTP,
-                          --asn as a whois tunnel (CONNECT); a host that
-                          only reaches the Internet through a proxy sets one
+                          proxies for the downloads of --asn and --ix
   MPMTR_DEBUG_PKT, MPMTR_DEBUG_APP
                           debug output to stderr (see man mpmtr)
   MPMTR_DEBUG_ANYCAST     a file the census answers are written to on exit,
