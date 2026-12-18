@@ -1159,7 +1159,7 @@ var helpText = []string{
 	"  ?  h           this help; Esc closes it; ↑ ↓ PgUp PgDn scroll it",
 	"  d              next view: route tree → servers (--anycast) → flow table → one flow",
 	"  p              pause the screen; measuring goes on",
-	"  r              reset the counters on the screen (Snt, Loss%, RTT): routes and verdicts go on",
+	"  r              reset the end-to-end counters (DST rows, probe counts, failure shares, RTT): routers' rows, routes and verdicts go on",
 	"  R              full reset: a new measurement epoch, routes observed afresh, warm-up again",
 	"  Tab  n         next endpoint (several targets)",
 	"  Ctrl-L         redraw the whole screen",

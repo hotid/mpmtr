@@ -441,15 +441,33 @@ func TestResetCounters(t *testing.T) {
 		}
 		was[f] = before{f.State(), f.route.Ver, f.rtt.ring.Len()}
 	}
+	if snap := s.c.Snapshot(SnapOpts{Only: AllEndpoints}); snap.Endpoints[0].W5.Valid == 0 {
+		t.Fatal("no probe counted before the reset")
+	}
 	s.c.ResetCounters()
 	snap := s.c.Snapshot(SnapOpts{Hops: true, Only: AllEndpoints})
+	// the probe counts of the summary, the endpoint and the flow table
+	// start from zero too, not only Snt/Loss%/RTT
+	if e := snap.Endpoints[0]; e.W5.Valid != 0 || e.Agg.W5.Valid != 0 || e.Agg.WorstFlow != "" {
+		t.Fatalf("endpoint window still counted after the reset: %+v, worst %q", e.W5, e.Agg.WorstFlow)
+	}
+	for _, g := range snap.Endpoints[0].Groups {
+		if g.W5.Valid != 0 {
+			t.Fatalf("route %s: window still counted after the reset: %+v", g.ID, g.W5)
+		}
+	}
 	for _, fs := range snap.Endpoints[0].Flows {
 		if fs.RTT.N != 0 || fs.RTT.Window != 0 {
 			t.Fatalf("%s: RTT still counted after the reset: %+v", fs.Name, fs.RTT)
 		}
+		if fs.W5.Valid != 0 || fs.W60.Valid != 0 {
+			t.Fatalf("%s: window still counted after the reset: 5m %+v 60s %+v", fs.Name, fs.W5, fs.W60)
+		}
+		// the routers' rows are kept: they say where the route goes, and
+		// their numbers are not the endpoint's
 		for _, h := range fs.Hops {
-			if h.Kind != KindDst && h.Sent != 0 {
-				t.Fatalf("%s TTL %d: %d probes still counted", fs.Name, h.TTL, h.Sent)
+			if h.Kind == KindHop && h.Sent == 0 {
+				t.Fatalf("%s TTL %d: the router's row was reset", fs.Name, h.TTL)
 			}
 		}
 	}
@@ -459,7 +477,12 @@ func TestResetCounters(t *testing.T) {
 				f.Name(), f.C.Sent, f.State(), b.state, f.route.Ver, b.rver, f.rtt.ring.Len(), b.ring)
 		}
 	}
-	s.run(20 * time.Second)
+	s.run(3 * time.Second)
+	// counted again at once, not from the next window bucket on
+	if e := s.c.Snapshot(SnapOpts{Only: AllEndpoints}).Endpoints[0]; e.W5.Valid == 0 {
+		t.Fatal("nothing counted 3 s after the reset")
+	}
+	s.run(17 * time.Second)
 	s.c.Flush()
 	if len(s.events) != n {
 		t.Fatalf("reset produced events: %v", evTypes(s.events[n:]))
@@ -468,6 +491,19 @@ func TestResetCounters(t *testing.T) {
 	for _, fs := range snap.Endpoints[0].Flows {
 		if fs.State != FOK || fs.RTT.N == 0 || fs.RTT.Window != fs.RTT.N {
 			t.Fatalf("%s after 20 s: %s, RTT %+v", fs.Name, fs.State, fs.RTT)
+		}
+		if fs.W5.Valid == 0 || fs.W5.Valid > int64(fs.Executed) {
+			t.Fatalf("%s after 20 s: %d probes in the shown window, %d executed since the reset", fs.Name, fs.W5.Valid, fs.Executed)
+		}
+	}
+	// R after r: the windows start over, nothing is taken off them
+	s.c.ResetCounters()
+	s.run(2 * time.Second)
+	s.c.ResetStats()
+	s.run(2 * time.Second)
+	for _, fs := range s.c.Snapshot(SnapOpts{Only: AllEndpoints}).Endpoints[0].Flows {
+		if fs.W5.Valid <= 0 || fs.W5.Valid > int64(fs.Executed) {
+			t.Fatalf("%s after r and R: %d probes in the shown window, %d executed", fs.Name, fs.W5.Valid, fs.Executed)
 		}
 	}
 }

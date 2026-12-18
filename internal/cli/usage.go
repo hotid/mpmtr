@@ -154,7 +154,7 @@ OTHER
 INTERACTIVE KEYS
   q quit (an end of input on the terminal quits too; a redirected input that
     ends leaves the screen until Ctrl-C) · p pause screen (measuring continues) ·
-  r reset the counters (routes and verdicts go on) · R full reset (new epoch) ·
+  r reset the end-to-end counters · R full reset (new epoch) ·
   d next view (route tree / flow table / one flow / servers with --anycast) ·
   s ← → sort the flow table or the servers ·
   f focus: trace the open flow every interval ·

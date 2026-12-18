@@ -244,6 +244,12 @@ type Core struct {
 	evalBN     int64
 	epochStart Mono
 	epochNum   int
+	// shownFrom is the window bucket the shown numbers (the failure shares,
+	// probe counts and CIs of the screen and the reports) start from, less
+	// what each flow's bucket held then (Flow.shownBase): after "r" they
+	// start from zero, while the verdicts go on from the whole windows.
+	// -1: everything.
+	shownFrom int64
 
 	ev *eventSink
 
@@ -270,6 +276,7 @@ func New(cfg Config, tr Transport, env Env, clk Clock) *Core {
 	c.ev = newEventSink(c)
 	c.now, c.nowRT = clk.Now()
 	c.bucket = Mono(c.cfg.BucketDur())
+	c.shownFrom = -1
 	return c
 }
 

@@ -284,8 +284,9 @@ TTL   HOST                                      Loss%  Snt    Last     Med     P
   * **`Esc`** — goes back.
   * **`Tab`** — switches endpoint.
   * **`p`** — pauses the screen (measuring continues).
-  * **`r`** — resets the counters on the screen (Snt, Loss%, RTT); routes
-    and verdicts go on.
+  * **`r`** — resets the end-to-end counters on the screen (DST rows,
+    probe counts, failure shares, RTT, the flow table); the routers' rows,
+    routes and verdicts go on.
   * **`R`** — full reset: a new measurement epoch, routes observed afresh,
     a fresh warmup.
   * **`Ctrl-L`** — redraws the whole screen (after another program wrote

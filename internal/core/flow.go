@@ -218,6 +218,12 @@ func (w *window) sumFrom(cur int64, span int, floor int64) Window {
 
 func (w *window) reset() { *w = window{} }
 
+func (w Window) minus(o Window) Window {
+	return Window{w.Valid - o.Valid, w.Timeout - o.Timeout, w.Unreach - o.Unreach, w.App - o.App,
+		w.AppFail - o.AppFail, w.Positive - o.Positive, w.Skipped - o.Skipped, w.Impaired - o.Impaired,
+		w.WeakUnexp - o.WeakUnexp}
+}
+
 type rttSample struct {
 	us uint32
 	bn int32
@@ -360,8 +366,11 @@ type Flow struct {
 	lastSeq  uint32
 	isnF     uint32 // per-4-tuple ISN offset (RFC 6528 F())
 
-	C         Counters
-	win       window
+	C   Counters
+	win window
+	// shownBase is what the window's bucket shownFrom held when the
+	// counters were reset ("r"): the shown numbers leave it out.
+	shownBase Window
 	rtt       rttState
 	lastE2E   Mono // when the last E2E probe completed
 	episode   lossEpisodes

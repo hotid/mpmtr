@@ -363,11 +363,13 @@ Quit.
 Pause the screen; measuring continues.
 
 **r**  
-Reset the counters on the screen: Snt, Loss%, the round-trip times of
-the hop and DST rows, the flow table and the measurer line start from
-zero. The routes, the tree and the verdicts go on (they are judged on
-their own 5-minute windows): nothing is traced again and no warmup
-starts.
+Reset the end-to-end counters on the screen: the DST rows, the probe
+counts, failure shares, CIs and round-trip times of the summary, the
+endpoint line and the flow table, and the measurer line start from zero.
+The routers' rows keep their numbers. The routes, the tree and the
+verdicts go on (they are judged on their own 5-minute windows, which the
+reset does not touch, so a flow can stay LOSS while its shown numbers
+start over): nothing is traced again and no warmup starts.
 
 **R**  
 Full reset: a new measurement epoch. The counters, the windows, the

@@ -436,8 +436,6 @@ func (c *Core) evalGroups(ep *Endpoint) {
 // becomes confirmed health.
 func (c *Core) evalEndpoint(ep *Endpoint) {
 	a := EndpointAgg{}
-	var rateSum float64
-	var rateN int
 	for _, f := range ep.Flows {
 		if !f.Role.Monitored() {
 			continue
@@ -464,25 +462,6 @@ func (c *Core) evalEndpoint(ep *Endpoint) {
 		if f.sm.rttRel || f.sm.rttAbs {
 			a.RTTDegraded++
 		}
-		w := f.win.sum(c.bucketNum(c.now), WindowLong)
-		a.W5.Valid += w.Valid
-		a.W5.Timeout += w.Timeout
-		a.W5.App += w.App
-		a.W5.AppFail += w.AppFail
-		a.W5.Unreach += w.Unreach
-		a.W5.Positive += w.Positive
-		a.W5.Skipped += w.Skipped
-		a.W5.Impaired += w.Impaired
-		if r, ok := stats.Rate(w.Failures(), w.Valid); ok {
-			rateSum += r
-			rateN++
-			if r > a.WorstFailure || a.WorstFlow == "" {
-				a.WorstFailure, a.WorstFlow = r, f.Name()
-			}
-			if w.Positive == 0 && w.Valid >= int64(c.cfg.DownAfter) {
-				a.FullyDown++
-			}
-		}
 	}
 	rel := a.Total - a.Invalid
 	a.Measured = a.OK + a.Loss + a.Down
@@ -490,10 +469,7 @@ func (c *Core) evalEndpoint(ep *Endpoint) {
 		a.Coverage = float64(a.Measured) / float64(rel)
 		a.ProblemShare = float64(a.Loss+a.Down) / float64(rel)
 	}
-	if rateN > 0 {
-		a.AvgFailure = rateSum / float64(rateN)
-	}
-	a.PooledFailure, a.PooledOK = stats.Rate(a.W5.Failures(), a.W5.Valid)
+	c.aggWindows(ep, &a, false)
 	ep.agg = a
 
 	st, sc := EPUnknown, ScopeUnknown
@@ -541,6 +517,61 @@ func (c *Core) evalEndpoint(ep *Endpoint) {
 	}
 	cov.Incomplete = cov.Represented < cov.Groups
 	ep.coverage = cov
+}
+
+// shownWin is the window of f as shown: from the bucket of the last "r" on,
+// without what that bucket held then.
+func (c *Core) shownWin(f *Flow, bn int64, span int) Window {
+	if c.shownFrom < 0 {
+		return f.win.sum(bn, span)
+	}
+	w := f.win.sumFrom(bn, span, c.shownFrom)
+	if c.shownFrom > bn-int64(span) {
+		w = w.minus(f.shownBase)
+	}
+	return w
+}
+
+// aggWindows fills the window part of the endpoint aggregate (probe counts,
+// pooled, average and worst failure share, fully failing flows): from the
+// whole windows for the verdicts, from what is shown (since "r") otherwise.
+func (c *Core) aggWindows(ep *Endpoint, a *EndpointAgg, shown bool) {
+	a.W5, a.WorstFailure, a.WorstFlow, a.FullyDown, a.AvgFailure = Window{}, 0, "", 0, 0
+	var rateSum float64
+	var rateN int
+	bn := c.bucketNum(c.now)
+	for _, f := range ep.Flows {
+		if !f.Role.Monitored() || f.State() == FInvalid {
+			continue
+		}
+		w := f.win.sum(bn, WindowLong)
+		if shown {
+			w = c.shownWin(f, bn, WindowLong)
+		}
+		a.W5.Valid += w.Valid
+
+		a.W5.Timeout += w.Timeout
+		a.W5.App += w.App
+		a.W5.AppFail += w.AppFail
+		a.W5.Unreach += w.Unreach
+		a.W5.Positive += w.Positive
+		a.W5.Skipped += w.Skipped
+		a.W5.Impaired += w.Impaired
+		if r, ok := stats.Rate(w.Failures(), w.Valid); ok {
+			rateSum += r
+			rateN++
+			if r > a.WorstFailure || a.WorstFlow == "" {
+				a.WorstFailure, a.WorstFlow = r, f.Name()
+			}
+			if w.Positive == 0 && w.Valid >= int64(c.cfg.DownAfter) {
+				a.FullyDown++
+			}
+		}
+	}
+	if rateN > 0 {
+		a.AvgFailure = rateSum / float64(rateN)
+	}
+	a.PooledFailure, a.PooledOK = stats.Rate(a.W5.Failures(), a.W5.Valid)
 }
 
 // assignMonitors gives every route that discovery proved distinct (levels

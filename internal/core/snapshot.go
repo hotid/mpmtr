@@ -334,8 +334,12 @@ func (c *Core) Snapshot(o SnapOpts) *Snapshot {
 func (c *Core) epSnap(ep *Endpoint, hops, tree bool) EPSnap {
 	c.evalGroups(ep)
 	c.evalEndpoint(ep)
+	agg := ep.agg
+	if c.shownFrom >= 0 {
+		c.aggWindows(ep, &agg, true)
+	}
 	e := EPSnap{Target: ep.Target, Addr: ep.Addr, Port: ep.Port, State: ep.state, Scope: ep.scope,
-		Agg: ep.agg, W5: winSnap(ep.agg.W5), Coverage: ep.coverage, Discovery: ep.discoveryStatus(c.cfg.Discovery),
+		Agg: agg, W5: winSnap(agg.W5), Coverage: ep.coverage, Discovery: ep.discoveryStatus(c.cfg.Discovery),
 		Localization: ep.loc, Hetero: ep.hetero, Incident: ep.incident != nil}
 	for _, st := range ep.stopped {
 		// A route's identifier follows what is known of the route: say the
@@ -394,7 +398,7 @@ func (c *Core) flowSnap(f *Flow, hops bool) FlowSnap {
 	s := FlowSnap{Name: f.Name(), ID: f.ID, SPort: f.SPort(), Focus: f == c.focus, Src: f.Tmpl.Src, Role: f.Role,
 		State: f.State(), Avail: sm.avail, Quality: sm.quality, Reason: sm.reason, Invalid: f.invalid,
 		Level: f.level, C: f.C, Executed: f.Executed,
-		W60: winSnap(f.win.sum(bn, WindowShort)), W5: winSnap(f.win.sum(bn, WindowLong)),
+		W60: winSnap(c.shownWin(f, bn, WindowShort)), W5: winSnap(c.shownWin(f, bn, WindowLong)),
 		ConsecFail: sm.consecFail, ConsecPos: sm.consecPos, Episodes: f.episode.episodes, MaxRun: f.episode.max,
 		MeanRun: f.episode.mean(), RouteVer: f.route.Ver, RouteVers: len(f.routeHist) + 1, Distance: f.route.distance,
 		Sig: f.sig.canon, AssumedHops: f.sig.assumed, SinceOKMs: -1, DownNeed: c.downNeed(f)}
@@ -683,7 +687,7 @@ func (c *Core) groupSnap(g *Group) GroupSnap {
 		if f.State() == FUnknown && f.sm.reason == ReasonWarmup {
 			s.Warmup++
 		}
-		fw := f.win.sum(bn, WindowLong)
+		fw := c.shownWin(f, bn, WindowLong)
 		w.Valid += fw.Valid
 		w.Timeout += fw.Timeout
 		w.App += fw.App
