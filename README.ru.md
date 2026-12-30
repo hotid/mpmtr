@@ -46,39 +46,39 @@ mpmtr шлёт пробы **TCP SYN** с многих исходных порт�
 
 Один из четырёх путей ECMP теряет всё, остальные три в порядке. Проба,
 которой достался здоровый путь, не видит ничего плохого, а одно соединение
-из четырёх не устанавливается. `mpmtr -r -c 120` в такой сети (часть колонок
+из четырёх не устанавливается. `mpmtr -r -c 60` в такой сети (часть колонок
 и строк опущена):
 
 ```
-VERDICT 10.20.0.2:443: PARTIAL FAILURE: 1 of 4 flows fail on route D (sport 20004); the other
+VERDICT 10.20.0.2: PARTIAL FAILURE: 1 of 4 flows fail on route D (sport 20000); the other
 flows are fine. Suspected segment: 10.10.0.1→10.11.2.2 (observed hops, not a proven link).
 
-TTL   HOST               Loss%  Snt    Last     Med     P95  FLAGS
-1     10.10.0.1           0.0%  116    0.04    0.01    0.10
-2     ├─ 10.11.3.2        0.0%   89    0.10    0.03    0.08
-3     │  10.12.3.2        0.0%   89    0.06    0.04    0.11
-4     │  DST 10.20.0.2    0.0%  120    0.06    0.07    0.17  route A OK · sport 20001 · 17 ports
-2     ├─ 10.11.4.2        0.0%   80    0.05    0.05    0.12
-3     │  10.12.4.2        0.0%   79    0.05    0.07    0.13
-4     │  DST 10.20.0.2    0.0%  120    0.17    0.09    0.17  route B OK · sport 20000 · 13 ports
-2     ├─ 10.11.1.2        0.0%   92    0.03    0.02    0.05
-3     │  10.12.1.2        0.0%   92    0.05    0.03    0.12
-4     │  DST 10.20.0.2    0.0%  120    0.06    0.08    0.17  route C OK · sport 20011 · 20 ports
-2     └─ 10.11.2.2        0.0%   30    0.07    0.03    0.12
-3        DST            100.0%  120                          route D DOWN · sport 20004 · 10 ports
+TTL   HOST                Loss%  Snt    Last     Med     P95  FLAGS
+1     10.10.0.1            0.0%  105    0.06    0.01    0.09
+2     ├─ 10.11.1.2         0.0%   52    0.06    0.06    0.14
+3     │  10.12.1.2         0.0%   52    0.06    0.06    0.16
+4     │  DST 10.20.0.2     0.0%   60    0.07    0.12    0.20  route A OK · sport 20006 · 13 ports
+2     ├─ 10.11.4.2         0.0%   56    0.08    0.07    0.12
+3     │  10.12.4.2         0.0%   56    0.03    0.04    0.13
+4     │  DST 10.20.0.2     0.0%   60    0.07    0.15    0.20  route B OK · sport 20001 · 16 ports
+2     ├─ 10.11.3.2         0.0%   51    0.13    0.07    0.13
+3     │  10.12.3.2         0.0%   50    0.16    0.08    0.16
+4     │  DST 10.20.0.2     0.0%   60    0.09    0.11    0.20  route C OK · sport 20002 · 12 ports
+2     └─ 10.11.2.2         0.0%   21    0.06    0.03    0.07
+3        DST             100.0%   60                          route D DOWN · sport 20000 · 13 ports
 
 localization: SUSPECTED_SEGMENT  suspected segments: 10.10.0.1→10.11.2.2  suspected loss start TTL 3
-  + F5 sport 20004 DOWN: 120/120 failures in 5 min
-  + F5: no answer from TTL 3 on (20/20), the destination included
+  + F1 sport 20000 DOWN: 60/60 failures in 5 min
+  + F1: no answer from TTL 3 on (9/9), the destination included
   + segments seen in all failing groups and in no healthy group
   - segment SRC→10.10.0.1 is shared with healthy groups
   ! observed responder addresses do not identify physical links
 
-FLOW  SPORT  STATE  ROUTE  TRACED  EXEC VALID  TMO  FAIL5m  CI95
-F1    20000  OK     B      yes      120   120    0    0.0%  0.0–3.1%
-F2    20001  OK     A      yes      120   120    0    0.0%  0.0–3.1%
-F5    20004  DOWN   D      partly   120   120  120  100.0%  96.9–100.0%
-F12   20011  OK     C      yes      120   120    0    0.0%  0.0–3.1%
+FLOW  SPORT  NOW   RUN      LOST MAXRUN  ROUTE  TRACED  EXEC VALID  TMO  FAIL5m  CI95
+F1    20000  DOWN  DOWN    60/60     60  D      partly    60    60   60  100.0%  94.0–100.0%
+F2    20001  OK    OK       0/60      0  B      yes       60    60    0    0.0%  0.0–6.0%
+F3    20002  OK    OK       0/60      0  C      yes       60    60    0    0.0%  0.0–6.0%
+F7    20006  OK    OK       0/60      0  A      yes       60    60    0    0.0%  0.0–6.0%
 ```
 
 По 33 исходным портам найдено четыре маршрута. Каждый измеряется через свой
@@ -337,24 +337,52 @@ TTL   HOST                                      Loss%  Snt    Last     Med     P
 запуска (строка `pcap filter:`, в JSON `parameters.pcap_filter`, и на экране
 справки `?`): `tcpdump -w mpmtr.pcap '<фильтр>'` даёт запись для тикета.
 
+В таблице потоков отчёта два состояния: `NOW` — на конец замера и `RUN` — за
+весь замер. Поток, который потерял семь проб подряд и вернулся, сейчас `OK`,
+а за замер — `LOSS`. Над таблицей отчёт показывает, когда терялись пробы и на
+скольких потоках одновременно, и называет последний роутер, общий для всех
+теряющих потоков, на скольких бы маршрутах они ни были. Здесь два плеча того
+же стенда на 8 с отбрасывали всё во время `mpmtr -r -c 100 --flows 2`:
+
+```
+VERDICT 10.20.0.2: LOSS DURING THE RUN on 4 of 8 flows (sport 20000,20002,20004,20007), 4 of them
+DOWN for a time. At the end: OK: 0 of 653 probes failed (95% CI 0.0–0.6%) on 8 source ports, 4 routes.
+
+losses over the run: 28 probes, 28 of them in bursts (3 or more in a row on a flow)
+  18:18:16–18:18:24  4 of 8 flows (F1,F3,F5,F8), up to 4 at once, 28 probes lost
+  the last router all 4 losing flows (2 routes) share: 10.10.0.1, TTL 1; 4 of 4 flows without loss pass it too
+
+FLOW  SPORT  NOW   RUN      LOST MAXRUN  ROUTE
+F1    20000  OK    LOSS    7/100      7  B
+F2    20001  OK    OK      0/100      0  D
+F3    20002  OK    LOSS    7/100      7  A
+ …
+```
+
+`--flows N` считается на маршрут: 7 маршрутов с `--flows 4` — это 28 портов и
+28 SYN/с. Режим отчёта печатает это число в стандартный поток ошибок, как
+только маршруты известны, и предупреждает, если пробы не уложатся в
+`--report-timeout`.
+
 **Коды возврата** (отчёт и живой режим с `-c`):
 
 * **0** — все адреса OK.
-* **1** — LOSS/PARTIAL, без DOWN.
+* **1** — LOSS/PARTIAL, без DOWN; а также потери во время замера, которые к
+  его концу прошли, и потери, найденные в неполном отчёте.
 * **2** — подтверждённый DOWN.
 * **3** — недостаточно достоверных данных (UNKNOWN; адрес OK, у которого
   больше 25 % измеряемых портов без вердикта или не поддаются измерению;
-  неполный отчёт — истёк срок, прерван, остановился плагин — если при этом
-  нет подтверждённого DOWN).
+  неполный отчёт — истёк срок, прерван, остановился плагин), и потерь не
+  найдено.
 * **4** — ошибка параметров или выполнения (в том числе отказ захвата
   пакетов посреди запуска: отчёт всё равно печатается с пометкой
   INCOMPLETE).
 
-Приоритет по адресам: ошибка > DOWN > UNKNOWN > LOSS > OK.
+Приоритет по адресам: ошибка > DOWN > LOSS > UNKNOWN > OK.
 
 Короткий отчёт (`-c` < 30) не может дать OK или LOSS (на поток нужно
-тридцать действительных проб): он заканчивается кодом 3, а если адресат
-лежит — кодом 2.
+тридцать действительных проб): он заканчивается кодом 3, если адресат
+лежит — кодом 2, а если какой-то поток на время уходил в DOWN — кодом 1.
 
 `--discover` ничего не измеряет насквозь, поэтому его код говорит о списке
 маршрутов: 0 — поиск дошёл до своего правила остановки, 3 — оборван

@@ -1136,8 +1136,13 @@ func Text(w io.Writer, s *core.Snapshot, names Names, header string) {
 	for _, e := range s.Endpoints {
 		fmt.Fprintln(w)
 		_, v := Verdict(e, s.Impaired)
+		run := RunVerdict(e)
+		if run != "" {
+			v = run + " At the end: " + v
+		}
 		fmt.Fprintln(w, "VERDICT "+e.Target+": "+v)
 		EndpointHeader(w, e)
+		Losses(w, e, names)
 		fmt.Fprintln(w, "  route tree (hop Loss% = unanswered ICMP probes to that hop, not transit loss):")
 		Tree(w, e, names, 0)
 		if l := UnresolvedLine(e); l != "" {
@@ -1151,12 +1156,19 @@ func Text(w io.Writer, s *core.Snapshot, names Names, header string) {
 		}
 		Localization(w, e.Localization)
 		fmt.Fprintln(w, "  flows:")
-		fmt.Fprintln(w, "  "+FlowHeader)
+		header, line := FlowHeader, FlowLineNamed
+		if e.Losses != nil {
+			header, line = runFlowHeader, runFlowLine
+		}
+		fmt.Fprintln(w, "  "+header)
 		fl := append([]core.FlowSnap(nil), e.Flows...)
 		sort.SliceStable(fl, func(i, j int) bool { return fl[i].SPort < fl[j].SPort })
 		rn := RouteNames(e)
 		for _, f := range fl {
-			fmt.Fprintln(w, "  "+FlowLineNamed(f, dash(rn[f.Group])))
+			fmt.Fprintln(w, "  "+line(f, dash(rn[f.Group])))
+		}
+		if e.Losses != nil {
+			fmt.Fprintln(w, "  "+runLegend)
 		}
 		for _, l := range FlowLegend {
 			fmt.Fprintln(w, "  "+l)
@@ -1164,6 +1176,117 @@ func Text(w io.Writer, s *core.Snapshot, names Names, header string) {
 	}
 	fmt.Fprintln(w)
 	Measurer(w, s)
+}
+
+// The flow table of a report has the flow over the whole run next to its
+// state at the end: the columns RUN, LOST and MAXRUN after the state.
+const (
+	runColsAt = 23 // where ROUTE starts in FlowHeader
+	runLegend = "NOW = state at the end. RUN = the whole run: LOSS = significant loss, or DOWN for a time; DOWN = never answered. LOST = failed/valid probes of the run, MAXRUN = most failures in a row.\n" +
+		"  VALID to CI95 cover the last 5 min and start over when a flow comes back from DOWN."
+)
+
+var runFlowHeader = strings.Replace(FlowHeader[:runColsAt], "STATE", "NOW  ", 1) +
+	fmt.Sprintf("%-8s %9s %6s  ", "RUN", "LOST", "MAXRUN") + FlowHeader[runColsAt:]
+
+func runFlowLine(f core.FlowSnap, route string) string {
+	l := []rune(FlowLineNamed(f, route))
+	st := f.Run.State.String()
+	if f.Run.State == core.FInvalid {
+		st = "INVALID"
+	}
+	return string(l[:runColsAt]) + fmt.Sprintf("%-8s %9s %6d  ", st,
+		fmt.Sprintf("%d/%d", f.Run.Failed, f.Run.Valid), f.Run.Longest) + string(l[runColsAt:])
+}
+
+// RunVerdict says that flows failed over the run when the state at the end
+// does not: they came back, or the loss was not confirmed by then. "" when
+// there is nothing to add to the verdict.
+func RunVerdict(e core.EPSnap) string {
+	if e.Losses == nil || e.State == core.EPDown || e.State == core.EPLoss {
+		return ""
+	}
+	var ports []string
+	n, down := 0, 0
+	for _, f := range e.Flows {
+		if f.Run.State != core.FLoss && f.Run.State != core.FDown {
+			continue
+		}
+		n++
+		if f.Run.Downs > 0 {
+			down++
+		}
+		if len(ports) < 6 {
+			ports = append(ports, fmt.Sprint(f.SPort))
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	l := strings.Join(ports, ",")
+	if n > len(ports) {
+		l += fmt.Sprintf(" +%d", n-len(ports))
+	}
+	t := fmt.Sprintf("LOSS DURING THE RUN on %d of %d flows (sport %s)", n, len(e.Flows), l)
+	if down > 0 {
+		t += fmt.Sprintf(", %d of them DOWN for a time", down)
+	}
+	return t + "."
+}
+
+// maxBursts is how many bursts a text report lists; JSON has them all.
+const maxBursts = 10
+
+// Losses writes when probes were lost over the run and the last router the
+// losing flows share. Nothing without losses (or without EPSnap.Losses).
+func Losses(w io.Writer, e core.EPSnap, names Names) {
+	L := e.Losses
+	if L == nil || L.Lost == 0 {
+		return
+	}
+	fmt.Fprintf(w, "  losses over the run: %d probes, %d of them in bursts (3 or more in a row on a flow)\n", L.Lost, L.InBursts)
+	// The bursts with most flows are listed, in order of time.
+	idx := make([]int, len(L.Bursts))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool { return len(L.Bursts[idx[a]].Flows) > len(L.Bursts[idx[b]].Flows) })
+	idx = idx[:min(len(idx), maxBursts)]
+	sort.Ints(idx)
+	for _, i := range idx {
+		b := L.Bursts[i]
+		who := ""
+		if len(b.Flows) <= 6 {
+			who = " (" + strings.Join(b.Flows, ",") + ")"
+		}
+		once := ""
+		if len(b.Flows) > 1 {
+			once = fmt.Sprintf(", up to %d at once", b.AtOnce)
+		}
+		fmt.Fprintf(w, "    %s–%s  %d of %d flows%s%s, %d probes lost\n", b.From.Local().Format("15:04:05"), b.To.Local().Format("15:04:05"),
+			len(b.Flows), b.Measured, who, once, b.Lost)
+	}
+	if n := len(L.Bursts) - len(idx); n > 0 {
+		fmt.Fprintf(w, "    and %d more with fewer flows (JSON lists all)\n", n)
+	}
+	if L.Dropped > 0 {
+		fmt.Fprintf(w, "    %d older bursts of single flows are not kept\n", L.Dropped)
+	}
+	if s := L.Shared; s != nil {
+		ttl := fmt.Sprintf("TTL %d", s.TTL)
+		if s.TTLTo > 0 {
+			ttl = fmt.Sprintf("TTL %d-%d", s.TTL, s.TTLTo)
+		}
+		n := len(L.Flows) - s.NoRoute
+		fmt.Fprintf(w, "    the last router all %d losing flows (%d routes) share: %s, %s", n, s.LossRoutes, addr(names, s.Addr), ttl)
+		if s.OKFlows > 0 {
+			fmt.Fprintf(w, "; %d of %d flows without loss pass it too", s.OKThrough, s.OKFlows)
+		}
+		if s.NoRoute > 0 {
+			fmt.Fprintf(w, " (%d losing flows have no known route)", s.NoRoute)
+		}
+		fmt.Fprintln(w)
+	}
 }
 
 // JSONReport is the machine-readable report.

@@ -148,7 +148,7 @@ Counts probes actually executed (sent and resolved), not scheduled slots.
 A flow needs 30 valid probes before it can be called OK or LOSS (DOWN is
 detected earlier, by a run of failures), so a report with
 .B \-c
-below 30 ends with status 3 unless a flow is DOWN.
+below 30 ends with status 3 unless a flow is or was DOWN.
 .TP
 .B \-\-json
 Print the report as JSON (with
@@ -202,6 +202,14 @@ Source ports measured per route (default 1).
 One port per route answers "which route fails"; 2 or more also separate a
 route problem from a problem of a single 5-tuple (one LAG member, state on a
 middlebox).
+The number of routes multiplies it: 7 routes with
+.B \-\-flows 4
+are 28 ports, 28 SYN/s at the default interval.
+Report mode prints the number to standard error once the routes are known
+(when standard error is a terminal, with
+.I N
+above 1, or when the probes will not be done before
+.BR \-\-report\-timeout ).
 With
 .BR \-\-no\-discovery :
 ports measured in total.
@@ -798,6 +806,33 @@ measurer), plus the recent
 .BR events .
 Field names are stable; numbers are raw counts, RTT in microseconds.
 .PP
+The flow table of a report has the state of a flow at the end
+.RB ( NOW )
+and over the whole run
+.RB ( RUN ):
+LOSS when the lower bound of its failure rate over the run is above 2 % with
+30 or more valid probes, or when it was DOWN for a time; DOWN when it never
+answered.
+.B LOST
+is failed/valid probes of the run,
+.B MAXRUN
+the most failures in a row; the columns after them cover the last 5 min and
+start over when a flow comes back from DOWN.
+In JSON:
+.B run
+of a flow.
+.PP
+.B losses over the run
+(JSON:
+.BR losses )
+lists the bursts, 3 or more failures in a row on a flow, by time: bursts of
+different flows that overlap are one line, with the flows that had one, how
+many of them at once, and how many flows were being measured then.
+It also names the last router that all losing flows share, on however many
+routes they are, and how many flows without loss pass it too.
+That router is where the paths of the losing flows still were one, not a
+proven place of the loss.
+.PP
 Both formats include a
 .B pcap filter
 (JSON:
@@ -862,6 +897,9 @@ All endpoints OK.
 .TP
 .B 1
 LOSS or a partial failure, no DOWN.
+Also loss during the run that is over at its end (see
+.BR Report ),
+and loss found in an incomplete report.
 .TP
 .B 2
 Confirmed DOWN.
@@ -869,14 +907,14 @@ Confirmed DOWN.
 .B 3
 Not enough trustworthy data: UNKNOWN; an OK endpoint where more than 25 % of
 the measured ports have no verdict or cannot be measured; or an incomplete
-report (deadline, interrupt, a stopped plugin) with nothing confirmed DOWN.
+report (deadline, interrupt, a stopped plugin); and no loss found.
 .TP
 .B 4
 Invalid parameters or a runtime error (for example a missing capability, a
 failed \-\-events output, or the packet capture failing during the run: the
 report is still printed, marked INCOMPLETE).
 .PP
-Across endpoints the worst wins: error, then DOWN, then UNKNOWN, then LOSS,
+Across endpoints the worst wins: error, then DOWN, then LOSS, then UNKNOWN,
 then OK.
 .PP
 .B \-\-discover

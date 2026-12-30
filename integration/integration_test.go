@@ -300,6 +300,43 @@ func TestECMPDiscoveryMatchesWire(t *testing.T) {
 	}
 }
 
+// An outage of two arms that ends before the report does: every flow is OK
+// at the end, the report has the outage as loss of the run, at one time,
+// behind the last router before the arms, and the status is 1, also when the
+// report was cut short.
+func TestOutageDuringTheRun(t *testing.T) {
+	for _, args := range [][]string{{"-c", "160"}, {"-c", "900", "--report-timeout", "16s"}} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			time.Sleep(7 * time.Second)
+			for _, n := range []string{"2", "3"} {
+				exec.Command("ip", "netns", "exec", "mpr"+n, "tc", "qdisc", "replace", "dev", "r"+n+"b", "root", "netem", "loss", "100%").Run()
+			}
+			time.Sleep(3 * time.Second)
+			for _, n := range []string{"2", "3"} {
+				exec.Command("ip", "netns", "exec", "mpr"+n, "tc", "qdisc", "del", "dev", "r"+n+"b", "root").Run()
+			}
+		}()
+		r := mpmtr(t, append(append([]string{"-r", "--flows", "2", "--json"}, args...), append([]string{"10.20.0.2:443"}, fast...)...)...)
+		<-done
+		e := ep0(t, r)
+		if e.State == core.EPDown || e.State == core.EPLoss || r.Code != 1 || r.R.ExitCode != 1 {
+			t.Errorf("%v: endpoint %s, exit %d", args, e.State, r.Code)
+		}
+		if !strings.Contains(r.Stderr, "8 ports measured on 4 routes (--flows 2 is per route)") {
+			t.Errorf("%v: no load note: %q", args, r.Stderr)
+		}
+		L := e.Losses
+		if L == nil || len(L.Flows) != 4 || len(L.Bursts) != 1 || len(L.Bursts[0].Flows) != 4 || L.Bursts[0].AtOnce != 4 || L.Bursts[0].Measured != 8 {
+			t.Fatalf("%v: losses %+v", args, L)
+		}
+		if s := L.Shared; s == nil || s.Addr.String() != "10.10.0.1" || s.OKThrough != 4 || s.OKFlows != 4 {
+			t.Errorf("%v: shared router %+v", args, L.Shared)
+		}
+	}
+}
+
 // 30% loss on one arm: only that arm's
 // flows degrade, the endpoint is LOSS/PARTIAL and the localization points
 // to that arm's segments. Runs of 5 losses in a row are frequent at 30%

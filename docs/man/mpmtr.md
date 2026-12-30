@@ -105,7 +105,7 @@ after *N* probes per flow and print the final report. Counts probes
 actually executed (sent and resolved), not scheduled slots. A flow needs
 30 valid probes before it can be called OK or LOSS (DOWN is detected
 earlier, by a run of failures), so a report with **-c** below 30 ends
-with status 3 unless a flow is DOWN.
+with status 3 unless a flow is or was DOWN.
 
 **--json**  
 Print the report as JSON (with **--report** or **--discover**).
@@ -145,8 +145,12 @@ Hop probe deadline (default min(timeout, interval/2)).
 **--flows** *N*  
 Source ports measured per route (default 1). One port per route answers
 "which route fails"; 2 or more also separate a route problem from a
-problem of a single 5-tuple (one LAG member, state on a middlebox). With
-**--no-discovery**: ports measured in total.
+problem of a single 5-tuple (one LAG member, state on a middlebox). The
+number of routes multiplies it: 7 routes with **--flows 4** are 28
+ports, 28 SYN/s at the default interval. Report mode prints the number
+to standard error once the routes are known (when standard error is a
+terminal, with *N* above 1, or when the probes will not be done before
+**--report-timeout**). With **--no-discovery**: ports measured in total.
 
 **--sport-range** *A-B*  
 Source ports, used in order; at most this many ports are traced (default
@@ -604,6 +608,23 @@ routes, tree, servers, localization; metrics of the measurer), plus the
 recent **events**. Field names are stable; numbers are raw counts, RTT
 in microseconds.
 
+The flow table of a report has the state of a flow at the end (**NOW**)
+and over the whole run (**RUN**): LOSS when the lower bound of its
+failure rate over the run is above 2 % with 30 or more valid probes, or
+when it was DOWN for a time; DOWN when it never answered. **LOST** is
+failed/valid probes of the run, **MAXRUN** the most failures in a row;
+the columns after them cover the last 5 min and start over when a flow
+comes back from DOWN. In JSON: **run** of a flow.
+
+**losses over the run** (JSON: **losses**) lists the bursts, 3 or more
+failures in a row on a flow, by time: bursts of different flows that
+overlap are one line, with the flows that had one, how many of them at
+once, and how many flows were being measured then. It also names the
+last router that all losing flows share, on however many routes they
+are, and how many flows without loss pass it too. That router is where
+the paths of the losing flows still were one, not a proven place of the
+loss.
+
 Both formats include a **pcap filter** (JSON:
 **parameters.pcap_filter**; also on the help screen of the live view)
 for **tcpdump**(1): the probes, their answers and the ICMP errors about
@@ -650,7 +671,9 @@ In report mode, and in live mode with **-c**:
 All endpoints OK.
 
 **1**  
-LOSS or a partial failure, no DOWN.
+LOSS or a partial failure, no DOWN. Also loss during the run that is
+over at its end (see **Report**), and loss found in an incomplete
+report.
 
 **2**  
 Confirmed DOWN.
@@ -658,16 +681,16 @@ Confirmed DOWN.
 **3**  
 Not enough trustworthy data: UNKNOWN; an OK endpoint where more than 25
 % of the measured ports have no verdict or cannot be measured; or an
-incomplete report (deadline, interrupt, a stopped plugin) with nothing
-confirmed DOWN.
+incomplete report (deadline, interrupt, a stopped plugin); and no loss
+found.
 
 **4**  
 Invalid parameters or a runtime error (for example a missing capability,
 a failed --events output, or the packet capture failing during the run:
 the report is still printed, marked INCOMPLETE).
 
-Across endpoints the worst wins: error, then DOWN, then UNKNOWN, then
-LOSS, then OK.
+Across endpoints the worst wins: error, then DOWN, then LOSS, then
+UNKNOWN, then OK.
 
 **--discover** measures nothing end to end; its status is about the
 route list: 0 when discovery ran to its own stop rule, 3 when it was cut

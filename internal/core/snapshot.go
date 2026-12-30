@@ -156,6 +156,7 @@ type FlowSnap struct {
 	W60         WinSnap        `json:"window_60s"`
 	W5          WinSnap        `json:"window_5m"`
 	Life        WinSnap        `json:"lifetime"`
+	Run         RunSnap        `json:"run"` // the flow over the whole run
 	RTT         RTTSnap        `json:"rtt"`
 	SinceOKMs   int64          `json:"ms_since_last_success"`
 	ConsecFail  int            `json:"consecutive_failures"`
@@ -277,6 +278,7 @@ type EPSnap struct {
 	RouteRefresh int64           `json:"route_refresh_est_ms"`
 	Incident     bool            `json:"incident_trace_active"`
 	Anycast      *AnycastSnap    `json:"anycast,omitempty"`
+	Losses       *LossSummary    `json:"losses,omitempty"` // reports: what was lost over the run
 }
 
 // Snapshot is a consistent copy of the core state for UI and reports.
@@ -304,6 +306,7 @@ type Snapshot struct {
 type SnapOpts struct {
 	Hops bool // per-flow hop tables
 	Tree bool
+	Run  bool       // what was lost over the whole run (EPSnap.Losses)
 	Only EndpointID // the endpoint to include in detail (AllEndpoints: every one)
 }
 
@@ -326,7 +329,11 @@ func (c *Core) Snapshot(o SnapOpts) *Snapshot {
 	s.Events = append([]Event(nil), c.ev.recent...)
 	for _, ep := range c.eps {
 		detail := o.Only == AllEndpoints || o.Only == ep.ID
-		s.Endpoints = append(s.Endpoints, c.epSnap(ep, detail && o.Hops, detail && o.Tree))
+		e := c.epSnap(ep, detail && o.Hops, detail && o.Tree)
+		if detail && o.Run && !c.cfg.DiscoverOnly {
+			e.Losses = c.lossSummary(ep)
+		}
+		s.Endpoints = append(s.Endpoints, e)
 	}
 	return s
 }
@@ -403,6 +410,7 @@ func (c *Core) flowSnap(f *Flow, hops bool) FlowSnap {
 		MeanRun: f.episode.mean(), RouteVer: f.route.Ver, RouteVers: len(f.routeHist) + 1, Distance: f.route.distance,
 		Sig: f.sig.canon, AssumedHops: f.sig.assumed, SinceOKMs: -1, DownNeed: c.downNeed(f)}
 	s.BGLoss, s.FailAfter = sm.bg.rates()
+	s.Run = c.runSnap(f)
 	for i, r := range f.routeHist {
 		next := f.route
 		if i+1 < len(f.routeHist) {

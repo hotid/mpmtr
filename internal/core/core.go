@@ -1165,19 +1165,28 @@ func (c *Core) RevalidateRoutes() (changed int) {
 	return changed
 }
 
+// PortsSettled reports whether discovery and the census are over: until then
+// more routes and servers, and measured ports with them, may still come.
+func (c *Core) PortsSettled() bool {
+	if c.cfg.Discovery && !c.DiscoveryDone() {
+		return false
+	}
+	for _, ep := range c.eps {
+		if ep.ac != nil && ep.ac.status == ACRunning {
+			return false
+		}
+	}
+	return true
+}
+
 // ReportDone reports whether every monitored flow executed the configured
 // number of E2E probes (report mode).
 func (c *Core) ReportDone() bool {
 	if c.cfg.ReportCount == 0 {
 		return false
 	}
-	if c.cfg.Discovery && !c.DiscoveryDone() {
-		return false // more routes (and measured ports) may still come
-	}
-	for _, ep := range c.eps {
-		if ep.ac != nil && ep.ac.status == ACRunning {
-			return false // more servers (and measured ports) may still come
-		}
+	if !c.PortsSettled() {
+		return false
 	}
 	for _, ep := range c.eps {
 		for _, f := range ep.Flows {

@@ -182,6 +182,7 @@ func (c *Core) recordE2E(p *Probe) {
 		bn = 0
 	}
 	f.win.add(bn, o)
+	f.losses.add(p, o, c.maxSeriesGap(), f.sm.tcpDown)
 	if o.Valid() {
 		f.episode.add(o.Failure())
 		f.route.E2EValid++
@@ -281,6 +282,7 @@ func (c *Core) availUpdate(f *Flow, o Outcome) {
 		sm.avail = AvailDown
 		sm.downSince = c.now
 		sm.seqDown++
+		f.losses.downs++
 		if !sm.tcpDown {
 			sm.reason = ReasonAppDown
 		}
@@ -415,6 +417,7 @@ func (c *Core) ResetCounters() {
 		f.C = Counters{}
 		f.Executed = 0
 		f.shownBase = f.win.sum(c.shownFrom, 1)
+		f.losses = lossLog{}
 		r := &f.rtt
 		r.n, r.sum, r.min, r.max, r.last = 0, 0, 0, 0, 0
 		r.jit = stats.Jitter{}
@@ -437,6 +440,7 @@ func (c *Core) ResetStats() {
 		f.rtt = rttState{ring: f.rtt.ring, baseline: base}
 		f.rtt.ring.Reset()
 		f.episode = lossEpisodes{}
+		f.losses = lossLog{}
 		seqD, seqL, seqR := f.sm.seqDown, f.sm.seqLoss, f.sm.seqRTT
 		f.sm.init(c.now)
 		f.sm.seqDown, f.sm.seqLoss, f.sm.seqRTT = seqD, seqL, seqR

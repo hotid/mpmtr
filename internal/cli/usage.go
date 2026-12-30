@@ -32,8 +32,9 @@ READING THE RESULT
   or LOSS, ~30 s at the default interval; DOWN is detected earlier). Hop
   Loss% is the share of unanswered ICMP probes to that hop; it is NOT
   transit loss unless it persists on later hops and E2E.
-  Exit codes (report): 0 OK, 1 loss/partial, 2 down, 3 not enough data or
-  an incomplete report, 4 error. --discover: 0 complete, 3 cut short.
+  Exit codes (report): 0 OK, 1 loss/partial, also loss during the run that
+  is over at its end, 2 down, 3 not enough data or an incomplete report with
+  no loss found, 4 error. --discover: 0 complete, 3 cut short.
   With --interval above 1s the 5 min / 60 s windows stretch to 300 / 60
   probe intervals (the thresholds are numbers of probes).
 
@@ -57,8 +58,10 @@ PROBING                   (D = seconds like 0.2 or 5, or units: 200ms, 1m30s)
       --timeout D         reply deadline, <= interval (default: 1s, or the
                           interval if shorter)
       --hop-timeout D     hop probe deadline (default min(timeout, interval/2))
-      --flows N           source ports measured per route (default 1);
-                          with --no-discovery: ports measured in total
+      --flows N           source ports measured per route (default 1): 7
+                          routes with --flows 4 are 28 ports, 28 SYN/s; -r
+                          prints the number once the routes are known.
+                          With --no-discovery: ports measured in total
       --sport-range A-B   source ports, used in order; at most this many are
                           traced (default 20000-20255; if another mpmtr
                           instance uses them, the next free block is taken);

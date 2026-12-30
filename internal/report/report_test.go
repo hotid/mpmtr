@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hotid/mpmtr/internal/wire"
 
@@ -102,5 +103,41 @@ func TestMPLSFlag(t *testing.T) {
 		if !strings.HasSuffix(strings.TrimSpace(line), tc.want) {
 			t.Errorf("want %q at the end of %q", tc.want, line)
 		}
+	}
+}
+
+// A report has the state at the end and the whole run side by side, says
+// when flows lost probes together and which router the losing flows share.
+func TestReportLosses(t *testing.T) {
+	at := time.Date(2026, 1, 2, 12, 0, 10, 0, time.Local)
+	e := core.EPSnap{Target: "t", Addr: netip.MustParseAddr("198.51.100.10"), Port: 443, State: core.EPOK, Agg: core.EndpointAgg{Total: 2, OK: 2},
+		Flows: []core.FlowSnap{
+			{Name: "F23", SPort: 20022, State: core.FOK, Run: core.RunSnap{State: core.FLoss, Valid: 40, Failed: 6, Longest: 6, Downs: 1}},
+			{Name: "F32", SPort: 20031, State: core.FOK, Run: core.RunSnap{State: core.FOK, Valid: 40}}},
+		Losses: &core.LossSummary{Flows: []string{"F23", "F24"}, Lost: 13, InBursts: 12,
+			Bursts: []core.LossBurst{{From: at, To: at.Add(7 * time.Second), Flows: []string{"F23", "F24"}, AtOnce: 2, Measured: 28, Lost: 12}},
+			Shared: &core.SharedRouter{Addr: netip.MustParseAddr("192.0.2.183"), TTL: 9, LossRoutes: 2, OKThrough: 16, OKFlows: 16}}}
+	var b strings.Builder
+	Text(&b, &core.Snapshot{Endpoints: []core.EPSnap{e}}, nil, "")
+	out := b.String()
+	for _, want := range []string{
+		"VERDICT t: LOSS DURING THE RUN on 1 of 2 flows (sport 20022), 1 of them DOWN for a time. At the end: OK:",
+		"12:00:10–12:00:17  2 of 28 flows (F23,F24), up to 2 at once, 12 probes lost",
+		"the last router all 2 losing flows (2 routes) share: 192.0.2.183, TTL 9; 16 of 16 flows without loss pass it too",
+		"F23   20022  OK        LOSS          6/40      6  ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in\n%s", want, out)
+		}
+	}
+	h, l := []rune(runFlowHeader), []rune(runFlowLine(e.Flows[0], "ROUTE"))
+	if i, j := strings.Index(string(h), "ROUTE"), strings.Index(string(l), "ROUTE"); i < 0 || i != j {
+		t.Errorf("ROUTE at %d in the header, %d in the row", i, j)
+	}
+	e.Losses = nil // the live screen and the periodic summaries
+	b.Reset()
+	Text(&b, &core.Snapshot{Endpoints: []core.EPSnap{e}}, nil, "")
+	if out := b.String(); strings.Contains(out, "MAXRUN") || strings.Contains(out, "DURING THE RUN") {
+		t.Errorf("run columns without a run summary:\n%s", out)
 	}
 }

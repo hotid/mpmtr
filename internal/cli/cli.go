@@ -583,7 +583,7 @@ func Build(f *flags, targets []string, stdout, stderr io.Writer) (*app.Options, 
 		o.Warnings = append(o.Warnings, blockNote)
 	}
 	if o.Core.ReportCount > 0 && o.Core.ReportCount < 30 {
-		o.Warnings = append(o.Warnings, fmt.Sprintf("note: -c %d is below the 30 results a flow needs to be called OK or LOSS: unless it is DOWN the result will be UNKNOWN (exit 3); use -c 30 or more", o.Core.ReportCount))
+		o.Warnings = append(o.Warnings, fmt.Sprintf("note: -c %d is below the 30 results a flow needs to be called OK or LOSS: unless it goes DOWN the result will be UNKNOWN (exit 3); use -c 30 or more", o.Core.ReportCount))
 	}
 	need := f.flows
 	if !f.noDiscovery {
@@ -723,6 +723,7 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 	timedOut := false
 	isTTY := term.IsTerminal(int(os.Stderr.Fd()))
 	lastProg := time.Now()
+	loadSaid := false
 	rt.Loop(ctx, func(c *core.Core) bool {
 		if time.Now().After(deadline) {
 			timedOut = true
@@ -735,6 +736,17 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 		}
 		if o.Discover {
 			return c.DiscoveryDone()
+		}
+		if !loadSaid && o.Core.Discovery && c.PortsSettled() {
+			loadSaid = true
+			for _, e := range c.Snapshot(core.SnapOpts{}).Endpoints {
+				if l := loadNote(e, o, time.Until(deadline), isTTY); l != "" {
+					if isTTY {
+						l = "\r\x1b[K" + l
+					}
+					fmt.Fprintln(o.Stderr, l)
+				}
+			}
 		}
 		return c.ReportDone()
 	})
@@ -750,7 +762,7 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 		c.StopDiscovery()
 		c.EvaluateNow()
 		c.Flush()
-		snap = c.Snapshot(core.SnapOpts{Hops: true, Tree: true, Only: core.AllEndpoints})
+		snap = c.Snapshot(core.SnapOpts{Hops: true, Tree: true, Run: true, Only: core.AllEndpoints})
 		events = c.RecentEvents()
 		if !o.Discover {
 			d, t := c.ReportProgress()
@@ -836,6 +848,37 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 	return code
 }
 
+// loadNote says how many end-to-end SYNs the run sends to an endpoint, once
+// the routes and so the measured ports are known: --flows is per route, and
+// how many routes there are shows only here. Without a terminal it is said
+// when --flows asks for several ports per route, or when the probes will not
+// be done before the deadline (a flow that is DOWN takes longer still: it
+// gives slots to the traces).
+func loadNote(e core.EPSnap, o *app.Options, left time.Duration, always bool) string {
+	n, routes := len(e.Flows), 0
+	for _, g := range e.Groups {
+		if g.Monitored > 0 {
+			routes++
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	rate := min(float64(n)/o.Core.Interval.Seconds(), o.Core.EndpointPPS)
+	need := time.Duration(float64(n*o.Count) / rate * float64(time.Second))
+	late := need > left
+	if !always && !late && o.Core.Flows <= 1 {
+		return ""
+	}
+	l := fmt.Sprintf("mpmtr: %s: %d ports measured on %d routes (--flows %d is per route): %.4g SYN/s to the target, %d in all with -c %d",
+		e.Target, n, routes, o.Core.Flows, rate, n*o.Count, o.Count)
+	if late {
+		l += fmt.Sprintf("; that takes at least %s and --report-timeout ends the run in %s: the report will be incomplete",
+			need.Round(time.Second), max(0, left).Round(time.Second))
+	}
+	return l
+}
+
 // settleNames gives the hop lookups (reverse DNS, AS, IX) of a final
 // report a few seconds to answer: rendering once asks for every address.
 func settleNames(rt *app.Runtime, o *app.Options, snap *core.Snapshot) {
@@ -846,10 +889,17 @@ func settleNames(rt *app.Runtime, o *app.Options, snap *core.Snapshot) {
 	rt.Names.Settle(10 * time.Second)
 }
 
-// exitCode applies the documented priority across endpoints.
+// exitCode applies the documented priority across endpoints. Loss that was
+// found stays found when other data is missing, so it comes before that; and
+// it is loss over the run, whether or not the flow answers again at the end.
 func exitCode(s *core.Snapshot, incomplete bool) int {
 	down, unknown, loss := false, false, false
 	for _, e := range s.Endpoints {
+		for _, f := range e.Flows {
+			if f.Run.State == core.FLoss || f.Run.State == core.FDown {
+				loss = true
+			}
+		}
 		switch e.State {
 		case core.EPDown:
 			down = true
@@ -868,10 +918,10 @@ func exitCode(s *core.Snapshot, incomplete bool) int {
 	switch {
 	case down:
 		return ExitDown
-	case unknown, incomplete:
-		return ExitUnknown
 	case loss:
 		return ExitLoss
+	case unknown, incomplete:
+		return ExitUnknown
 	}
 	return ExitOK
 }
@@ -955,7 +1005,7 @@ func runLive(ctx context.Context, rt *app.Runtime, o *app.Options) int {
 	}
 	if o.Count > 0 {
 		rt.C.EvaluateNow()
-		s := rt.C.Snapshot(core.SnapOpts{Tree: true, Only: core.AllEndpoints})
+		s := rt.C.Snapshot(core.SnapOpts{Tree: true, Run: true, Only: core.AllEndpoints})
 		evErr := rt.CloseEvents()
 		d, t := rt.C.ReportProgress()
 		incomplete := d < t

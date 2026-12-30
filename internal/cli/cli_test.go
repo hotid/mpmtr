@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hotid/mpmtr/internal/app"
 	"github.com/hotid/mpmtr/internal/core"
 	"github.com/hotid/mpmtr/internal/wire"
 )
@@ -253,12 +254,16 @@ func TestModuleVersion(t *testing.T) {
 	}
 }
 
-// The exit code: DOWN wins, then missing data (an UNKNOWN endpoint, an
-// incomplete report, too many ports without a verdict or unmeasurable), then
-// LOSS.
+// The exit code: DOWN wins, then LOSS (at the end or during the run), then
+// missing data (an UNKNOWN endpoint, an incomplete report, too many ports
+// without a verdict or unmeasurable).
 func TestExitCode(t *testing.T) {
 	ep := func(state core.EPState, total, unknown, invalid int) core.EPSnap {
 		return core.EPSnap{State: state, Agg: core.EndpointAgg{Total: total, Unknown: unknown, Invalid: invalid}}
+	}
+	ran := func(e core.EPSnap, run core.FState) core.EPSnap {
+		e.Flows = []core.FlowSnap{{Run: core.RunSnap{State: core.FOK}}, {Run: core.RunSnap{State: run}}}
+		return e
 	}
 	for _, tc := range []struct {
 		name       string
@@ -273,8 +278,11 @@ func TestExitCode(t *testing.T) {
 		{"ok, unknown and invalid together above a quarter", []core.EPSnap{ep(core.EPOK, 6, 1, 1)}, false, ExitUnknown},
 		{"ok but incomplete", []core.EPSnap{ep(core.EPOK, 4, 0, 0)}, true, ExitUnknown},
 		{"loss", []core.EPSnap{ep(core.EPLoss, 4, 0, 0)}, false, ExitLoss},
-		{"loss but incomplete", []core.EPSnap{ep(core.EPLoss, 4, 0, 0)}, true, ExitUnknown},
-		{"loss and an unknown endpoint", []core.EPSnap{ep(core.EPLoss, 4, 0, 0), ep(core.EPUnknown, 4, 4, 0)}, false, ExitUnknown},
+		{"loss but incomplete", []core.EPSnap{ep(core.EPLoss, 4, 0, 0)}, true, ExitLoss},
+		{"loss and an unknown endpoint", []core.EPSnap{ep(core.EPLoss, 4, 0, 0), ep(core.EPUnknown, 4, 4, 0)}, false, ExitLoss},
+		{"ok at the end, loss during the run", []core.EPSnap{ran(ep(core.EPOK, 2, 0, 0), core.FLoss)}, false, ExitLoss},
+		{"unknown at the end, loss during the run, incomplete", []core.EPSnap{ran(ep(core.EPUnknown, 2, 1, 0), core.FLoss)}, true, ExitLoss},
+		{"ok over the run", []core.EPSnap{ran(ep(core.EPOK, 2, 0, 0), core.FOK)}, false, ExitOK},
 		{"down, incomplete", []core.EPSnap{ep(core.EPDown, 4, 0, 0), ep(core.EPOK, 4, 0, 0)}, true, ExitDown},
 	} {
 		if got := exitCode(&core.Snapshot{Endpoints: tc.eps}, tc.incomplete); got != tc.want {
@@ -366,5 +374,27 @@ func TestGuardLoopCapturesPanic(t *testing.T) {
 	case <-doneCtx.Done():
 	default:
 		t.Error("the context was not cancelled after a normal return")
+	}
+}
+
+// --flows is per route: the note says how many SYNs that makes, and that
+// they do not fit before the deadline.
+func TestLoadNote(t *testing.T) {
+	e := core.EPSnap{Target: "t", Flows: make([]core.FlowSnap, 28)}
+	for i := 0; i < 8; i++ {
+		e.Groups = append(e.Groups, core.GroupSnap{Monitored: 4 * min(1, 7-i)}) // the last one is not measured
+	}
+	o := &app.Options{Count: 40}
+	o.Core.Interval, o.Core.EndpointPPS, o.Core.Flows = time.Second, 500, 4
+	got := loadNote(e, o, time.Minute, false)
+	if want := "mpmtr: t: 28 ports measured on 7 routes (--flows 4 is per route): 28 SYN/s to the target, 1120 in all with -c 40"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	o.Core.Flows = 1
+	if got := loadNote(e, o, time.Minute, false); got != "" {
+		t.Errorf("one port per route, fits, no terminal: %q", got)
+	}
+	if got := loadNote(e, o, 30*time.Second, false); !strings.Contains(got, "takes at least 40s and --report-timeout ends the run in 30s") {
+		t.Errorf("does not fit: %q", got)
 	}
 }

@@ -45,39 +45,39 @@ configuration file: command-line flags and keys only.
 
 One of four ECMP paths drops everything; the other three are fine. A probe
 that happens to take a healthy path sees nothing wrong, and one connection
-in four fails. `mpmtr -r -c 120` on that network (some columns and lines
+in four fails. `mpmtr -r -c 60` on that network (some columns and lines
 left out):
 
 ```
-VERDICT 10.20.0.2:443: PARTIAL FAILURE: 1 of 4 flows fail on route D (sport 20004); the other
+VERDICT 10.20.0.2: PARTIAL FAILURE: 1 of 4 flows fail on route D (sport 20000); the other
 flows are fine. Suspected segment: 10.10.0.1→10.11.2.2 (observed hops, not a proven link).
 
-TTL   HOST               Loss%  Snt    Last     Med     P95  FLAGS
-1     10.10.0.1           0.0%  116    0.04    0.01    0.10
-2     ├─ 10.11.3.2        0.0%   89    0.10    0.03    0.08
-3     │  10.12.3.2        0.0%   89    0.06    0.04    0.11
-4     │  DST 10.20.0.2    0.0%  120    0.06    0.07    0.17  route A OK · sport 20001 · 17 ports
-2     ├─ 10.11.4.2        0.0%   80    0.05    0.05    0.12
-3     │  10.12.4.2        0.0%   79    0.05    0.07    0.13
-4     │  DST 10.20.0.2    0.0%  120    0.17    0.09    0.17  route B OK · sport 20000 · 13 ports
-2     ├─ 10.11.1.2        0.0%   92    0.03    0.02    0.05
-3     │  10.12.1.2        0.0%   92    0.05    0.03    0.12
-4     │  DST 10.20.0.2    0.0%  120    0.06    0.08    0.17  route C OK · sport 20011 · 20 ports
-2     └─ 10.11.2.2        0.0%   30    0.07    0.03    0.12
-3        DST            100.0%  120                          route D DOWN · sport 20004 · 10 ports
+TTL   HOST                Loss%  Snt    Last     Med     P95  FLAGS
+1     10.10.0.1            0.0%  105    0.06    0.01    0.09
+2     ├─ 10.11.1.2         0.0%   52    0.06    0.06    0.14
+3     │  10.12.1.2         0.0%   52    0.06    0.06    0.16
+4     │  DST 10.20.0.2     0.0%   60    0.07    0.12    0.20  route A OK · sport 20006 · 13 ports
+2     ├─ 10.11.4.2         0.0%   56    0.08    0.07    0.12
+3     │  10.12.4.2         0.0%   56    0.03    0.04    0.13
+4     │  DST 10.20.0.2     0.0%   60    0.07    0.15    0.20  route B OK · sport 20001 · 16 ports
+2     ├─ 10.11.3.2         0.0%   51    0.13    0.07    0.13
+3     │  10.12.3.2         0.0%   50    0.16    0.08    0.16
+4     │  DST 10.20.0.2     0.0%   60    0.09    0.11    0.20  route C OK · sport 20002 · 12 ports
+2     └─ 10.11.2.2         0.0%   21    0.06    0.03    0.07
+3        DST             100.0%   60                          route D DOWN · sport 20000 · 13 ports
 
 localization: SUSPECTED_SEGMENT  suspected segments: 10.10.0.1→10.11.2.2  suspected loss start TTL 3
-  + F5 sport 20004 DOWN: 120/120 failures in 5 min
-  + F5: no answer from TTL 3 on (20/20), the destination included
+  + F1 sport 20000 DOWN: 60/60 failures in 5 min
+  + F1: no answer from TTL 3 on (9/9), the destination included
   + segments seen in all failing groups and in no healthy group
   - segment SRC→10.10.0.1 is shared with healthy groups
   ! observed responder addresses do not identify physical links
 
-FLOW  SPORT  STATE  ROUTE  TRACED  EXEC VALID  TMO  FAIL5m  CI95
-F1    20000  OK     B      yes      120   120    0    0.0%  0.0–3.1%
-F2    20001  OK     A      yes      120   120    0    0.0%  0.0–3.1%
-F5    20004  DOWN   D      partly   120   120  120  100.0%  96.9–100.0%
-F12   20011  OK     C      yes      120   120    0    0.0%  0.0–3.1%
+FLOW  SPORT  NOW   RUN      LOST MAXRUN  ROUTE  TRACED  EXEC VALID  TMO  FAIL5m  CI95
+F1    20000  DOWN  DOWN    60/60     60  D      partly    60    60   60  100.0%  94.0–100.0%
+F2    20001  OK    OK       0/60      0  B      yes       60    60    0    0.0%  0.0–6.0%
+F3    20002  OK    OK       0/60      0  C      yes       60    60    0    0.0%  0.0–6.0%
+F7    20006  OK    OK       0/60      0  A      yes       60    60    0    0.0%  0.0–6.0%
 ```
 
 Four routes were found from 33 source ports. Each is measured through one
@@ -332,22 +332,50 @@ Reports carry a **tcpdump filter** for this run's probes, answers and ICMP
 errors (`pcap filter:` line, JSON `parameters.pcap_filter`, and the `?` help
 screen): `tcpdump -w mpmtr.pcap '<filter>'` gives a capture for a ticket.
 
+The flow table of a report has two states: `NOW`, at the end, and `RUN`, over
+the whole run. A flow that lost seven probes in a row and came back is `OK`
+now and `LOSS` over the run. Above it the report says when probes were lost
+and on how many flows at once, and names the last router that all losing flows
+share, whatever number of routes they are on. Here two arms of the same lab
+dropped everything for 8 s of `mpmtr -r -c 100 --flows 2`:
+
+```
+VERDICT 10.20.0.2: LOSS DURING THE RUN on 4 of 8 flows (sport 20000,20002,20004,20007), 4 of them
+DOWN for a time. At the end: OK: 0 of 653 probes failed (95% CI 0.0–0.6%) on 8 source ports, 4 routes.
+
+losses over the run: 28 probes, 28 of them in bursts (3 or more in a row on a flow)
+  18:18:16–18:18:24  4 of 8 flows (F1,F3,F5,F8), up to 4 at once, 28 probes lost
+  the last router all 4 losing flows (2 routes) share: 10.10.0.1, TTL 1; 4 of 4 flows without loss pass it too
+
+FLOW  SPORT  NOW   RUN      LOST MAXRUN  ROUTE
+F1    20000  OK    LOSS    7/100      7  B
+F2    20001  OK    OK      0/100      0  D
+F3    20002  OK    LOSS    7/100      7  A
+ …
+```
+
+`--flows N` is per route: 7 routes with `--flows 4` are 28 ports and 28 SYN/s.
+Report mode prints that number to standard error once the routes are known,
+and says when the probes will not be done before `--report-timeout`.
+
 **Exit codes** (report, and live mode with `-c`):
 
 * **0** — all endpoints OK.
-* **1** — LOSS/PARTIAL, no DOWN.
+* **1** — LOSS/PARTIAL, no DOWN; also loss during the run that is over at its
+  end, and loss found in an incomplete report.
 * **2** — confirmed DOWN.
 * **3** — not enough trustworthy data (UNKNOWN; an OK endpoint where more
   than 25 % of the measured ports have no verdict or cannot be measured; an
-  incomplete report — deadline, interrupt, a stopped plugin — unless
-  something is confirmed DOWN).
+  incomplete report — deadline, interrupt, a stopped plugin), and no loss
+  found.
 * **4** — parameter or runtime error (the packet capture failing mid-run is
   one: the report is still printed, marked INCOMPLETE).
 
-Priority across endpoints: error > DOWN > UNKNOWN > LOSS > OK.
+Priority across endpoints: error > DOWN > LOSS > UNKNOWN > OK.
 
 A short report (`-c` < 30) cannot give OK or LOSS (thirty valid probes are
-needed per flow): it ends with 3, or with 2 when the target is down.
+needed per flow): it ends with 3, or with 2 when the target is down, or with
+1 when a flow was DOWN for a time.
 
 `--discover` measures nothing end to end, so its exit code is about the route
 list: 0 when discovery ran to its own stop rule, 3 when it was cut short

@@ -374,6 +374,7 @@ type Flow struct {
 	rtt       rttState
 	lastE2E   Mono // when the last E2E probe completed
 	episode   lossEpisodes
+	losses    lossLog // loss history of the run, for reports
 	sm        flowSM
 	fits      []*Group // ambiguous: the routes this flow's incomplete trace fits
 	census    bool     // anycast: a census SYN is due on this port
