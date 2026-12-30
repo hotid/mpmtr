@@ -171,6 +171,14 @@ func TestPreflightSkipsBusyPorts(t *testing.T) {
 	if _, _, err := preflightPorts([]wire.Port{busy}, true, 1); err == nil {
 		t.Fatal("no free explicit port must be an error")
 	}
+	// Too few ports is not said to be busy ports, and busy ports are.
+	if _, _, err := preflightPorts(ports[1:], false, 8); err == nil || strings.Contains(err.Error(), "local sockets") ||
+		!strings.Contains(err.Error(), "has 2 source ports, at least 8 are needed") {
+		t.Fatalf("short range: %v", err)
+	}
+	if _, _, err := preflightPorts(ports, false, 3); err == nil || !strings.Contains(err.Error(), "only 2 of 3 source ports are free (the others are used by local sockets), at least 3 are needed") {
+		t.Fatalf("busy range: %v", err)
+	}
 }
 
 // Rates, probes in flight and source ports have upper bounds: an absurd
@@ -386,15 +394,20 @@ func TestLoadNote(t *testing.T) {
 	}
 	o := &app.Options{Count: 40}
 	o.Core.Interval, o.Core.EndpointPPS, o.Core.Flows = time.Second, 500, 4
-	got := loadNote(e, o, time.Minute, false)
+	got := loadNote(e, o, time.Minute)
 	if want := "mpmtr: t: 28 ports measured on 7 routes (--flows 4 is per route): 28 SYN/s to the target, 1120 in all with -c 40"; got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
 	o.Core.Flows = 1
-	if got := loadNote(e, o, time.Minute, false); got != "" {
-		t.Errorf("one port per route, fits, no terminal: %q", got)
+	e.Flows = e.Flows[:7]
+	if got := loadNote(e, o, time.Minute); !strings.Contains(got, "7 ports measured on 7 routes (--flows 1 is per route)") {
+		t.Errorf("more ports than --flows: %q", got)
 	}
-	if got := loadNote(e, o, 30*time.Second, false); !strings.Contains(got, "takes at least 40s and --report-timeout ends the run in 30s") {
+	e.Flows = e.Flows[:1]
+	if got := loadNote(e, o, time.Minute); got != "" {
+		t.Errorf("as many ports as --flows, fits: %q", got)
+	}
+	if got := loadNote(e, o, 30*time.Second); !strings.Contains(got, "takes at least 40s and --report-timeout ends the run in 30s") {
 		t.Errorf("does not fit: %q", got)
 	}
 }

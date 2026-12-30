@@ -30,6 +30,7 @@ type lossRun struct {
 // lossLog is the loss history of a flow since its counters were last reset.
 type lossLog struct {
 	first, last Mono // when its first and last valid probes were sent
+	firstRT     Wall
 	any         bool
 	cur         lossRun   // the run going on (n == 0: none)
 	bursts      []lossRun // ended runs of burstMin failures or more, oldest first
@@ -64,7 +65,7 @@ func (l *lossLog) add(p *Probe, o Outcome, maxGap Mono, down bool) {
 		l.endRun()
 	}
 	if !l.any {
-		l.first, l.any = p.sentMono, true
+		l.first, l.firstRT, l.any = p.sentMono, p.sentRT, true
 	}
 	l.last = p.sentMono
 	if !o.Failure() {
@@ -167,6 +168,9 @@ type LossSummary struct {
 	Lost     int           `json:"probes_lost"`
 	Dropped  int           `json:"bursts_dropped,omitempty"` // older bursts of single flows, not kept
 	Shared   *SharedRouter `json:"last_shared_router,omitempty"`
+	// AllAfter: seconds from the first probe to when every measured flow
+	// began to lose, soon after a start that was answered (allLostSoon).
+	AllAfter float64 `json:"all_flows_lost_after_s,omitempty"`
 }
 
 func (c *Core) lossSummary(ep *Endpoint) *LossSummary {
@@ -191,7 +195,41 @@ func (c *Core) lossSummary(ep *Endpoint) *LossSummary {
 		s.InBursts += b.Lost
 	}
 	s.Shared = sharedRouter(losing, fine)
+	s.AllAfter = allLostSoon(flows, s.Bursts).Seconds()
 	return s
+}
+
+const (
+	soonAfterStart = 30 * time.Second
+	allLostMin     = 3 // flows; fewer say little about "all"
+)
+
+// allLostSoon is how long after the first probe every measured flow began to
+// lose probes in a row, 0 when that is not what happened. The target
+// answered at first and the flows fail together soon after the probing
+// began: an outage, or the target's reaction to SYNs whose connections are
+// never completed. The measurement cannot tell the two apart.
+func allLostSoon(flows []*Flow, bursts []LossBurst) time.Duration {
+	var start Mono
+	var startRT time.Time
+	any := false
+	for _, f := range flows {
+		if f.losses.any && (!any || f.losses.first < start) {
+			start, startRT, any = f.losses.first, f.losses.firstRT.Time(), true
+		}
+	}
+	for _, b := range bursts {
+		d := b.From.Sub(startRT)
+		if d > soonAfterStart {
+			break // in order of time
+		}
+		// Bursts chained one after another are not one beginning: more than
+		// half of the flows must have been losing at the same moment.
+		if d > 0 && b.Measured >= allLostMin && len(b.Flows) == b.Measured && 2*b.AtOnce > b.Measured {
+			return d
+		}
+	}
+	return 0
 }
 
 // mergeBursts joins the bursts of the flows that overlap in time. Flows are

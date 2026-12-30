@@ -652,8 +652,11 @@ func preflightPorts(ports []wire.Port, explicit bool, need int) ([]wire.Port, []
 	if explicit && len(skipped) > 0 {
 		w = append(w, "note: skipping --src-ports in use by local sockets: "+strings.Join(skipped, ","))
 	}
+	if !explicit && len(ports) < need {
+		return nil, w, fmt.Errorf("--sport-range has %d source ports, at least %d are needed: finding the routes takes more ports than measuring them (--no-discovery needs only --flows of them)", len(ports), need)
+	}
 	if len(free) == 0 || (!explicit && len(free) < need) {
-		return nil, w, fmt.Errorf("only %d of %d source ports are free (the others are used by local sockets); use --sport-range with a less busy range", len(free), len(ports))
+		return nil, w, fmt.Errorf("only %d of %d source ports are free (the others are used by local sockets), at least %d are needed; use --sport-range with a less busy range", len(free), len(ports), max(1, need))
 	}
 	return free, w, nil
 }
@@ -740,7 +743,7 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 		if !loadSaid && o.Core.Discovery && c.PortsSettled() {
 			loadSaid = true
 			for _, e := range c.Snapshot(core.SnapOpts{}).Endpoints {
-				if l := loadNote(e, o, time.Until(deadline), isTTY); l != "" {
+				if l := loadNote(e, o, time.Until(deadline)); l != "" {
 					if isTTY {
 						l = "\r\x1b[K" + l
 					}
@@ -850,11 +853,10 @@ func runReport(ctx context.Context, rt *app.Runtime, o *app.Options, f *flags) i
 
 // loadNote says how many end-to-end SYNs the run sends to an endpoint, once
 // the routes and so the measured ports are known: --flows is per route, and
-// how many routes there are shows only here. Without a terminal it is said
-// when --flows asks for several ports per route, or when the probes will not
-// be done before the deadline (a flow that is DOWN takes longer still: it
-// gives slots to the traces).
-func loadNote(e core.EPSnap, o *app.Options, left time.Duration, always bool) string {
+// how many routes there are shows only here. "" when no more ports are
+// measured than --flows says and the probes will be done before the deadline
+// (a flow that is DOWN takes longer still: it gives slots to the traces).
+func loadNote(e core.EPSnap, o *app.Options, left time.Duration) string {
 	n, routes := len(e.Flows), 0
 	for _, g := range e.Groups {
 		if g.Monitored > 0 {
@@ -867,7 +869,7 @@ func loadNote(e core.EPSnap, o *app.Options, left time.Duration, always bool) st
 	rate := min(float64(n)/o.Core.Interval.Seconds(), o.Core.EndpointPPS)
 	need := time.Duration(float64(n*o.Count) / rate * float64(time.Second))
 	late := need > left
-	if !always && !late && o.Core.Flows <= 1 {
+	if !late && n <= o.Core.Flows {
 		return ""
 	}
 	l := fmt.Sprintf("mpmtr: %s: %d ports measured on %d routes (--flows %d is per route): %.4g SYN/s to the target, %d in all with -c %d",

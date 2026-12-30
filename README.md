@@ -341,7 +341,8 @@ dropped everything for 8 s of `mpmtr -r -c 100 --flows 2`:
 
 ```
 VERDICT 10.20.0.2: LOSS DURING THE RUN on 4 of 8 flows (sport 20000,20002,20004,20007), 4 of them
-DOWN for a time. At the end: OK: 0 of 653 probes failed (95% CI 0.0–0.6%) on 8 source ports, 4 routes.
+DOWN for a time; 28 of 800 probes failed (3.5%). At the end: OK: 0 of 653 probes failed (95% CI
+0.0–0.6%) on 8 source ports, 4 routes.
 
 losses over the run: 28 probes, 28 of them in bursts (3 or more in a row on a flow)
   18:18:16–18:18:24  4 of 8 flows (F1,F3,F5,F8), up to 4 at once, 28 probes lost
@@ -355,8 +356,8 @@ F3    20002  OK    LOSS    7/100      7  A
 ```
 
 `--flows N` is per route: 7 routes with `--flows 4` are 28 ports and 28 SYN/s.
-Report mode prints that number to standard error once the routes are known,
-and says when the probes will not be done before `--report-timeout`.
+When more ports are measured than `--flows` says, report mode prints that
+number to standard error once the routes are known, and says when the probes will not be done before `--report-timeout`.
 
 **Exit codes** (report, and live mode with `-c`):
 
@@ -469,6 +470,12 @@ use only programs you trust. Both are described in
   mpmtr detects the cases it can see (remote state, weak replies) and
   excludes them from loss, but an invisible middlebox policy can still bias
   results.
+* A target, or a firewall before it, may drop the probes themselves: they are
+  SYNs whose connections are never completed. It looks like loss. When every
+  flow begins to lose probes within 30 s of a start that was answered, the
+  report points out this possibility; it cannot tell it from an outage. Make
+  ordinary connections (`curl`) during a run to compare. `--app` does not
+  serve for that: its checks start only after an answered probe of the port.
 * One of those exclusions delays DOWN in a rare case. When the RST that ends
   a probe's handshake is lost, the server keeps the half-open connection and
   repeats its SYN/ACK at growing intervals (1 s, 3 s, 7 s … after the first).

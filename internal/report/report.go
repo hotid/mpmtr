@@ -1199,16 +1199,26 @@ func runFlowLine(f core.FlowSnap, route string) string {
 		fmt.Sprintf("%d/%d", f.Run.Failed, f.Run.Valid), f.Run.Longest) + string(l[runColsAt:])
 }
 
-// RunVerdict says that flows failed over the run when the state at the end
-// does not: they came back, or the loss was not confirmed by then. "" when
-// there is nothing to add to the verdict.
+// RunVerdict is the loss over the whole run, with the numbers of the RUN and
+// LOST columns. The verdict on the state at the end counts the windows, which
+// leave out what was before a flow came back from DOWN, and probes older than
+// 5 min. "" when nothing was lost, or when both are the same numbers.
 func RunVerdict(e core.EPSnap) string {
-	if e.Losses == nil || e.State == core.EPDown || e.State == core.EPLoss {
+	if e.Losses == nil {
 		return ""
 	}
 	var ports []string
-	n, down := 0, 0
+	n, down, now := 0, 0, 0
+	var valid, failed uint64
 	for _, f := range e.Flows {
+		if f.State == core.FInvalid {
+			continue // not in the endpoint's numbers either
+		}
+		valid += f.Run.Valid
+		failed += f.Run.Failed
+		if f.State == core.FLoss || f.State == core.FDown {
+			now++
+		}
 		if f.Run.State != core.FLoss && f.Run.State != core.FDown {
 			continue
 		}
@@ -1220,7 +1230,7 @@ func RunVerdict(e core.EPSnap) string {
 			ports = append(ports, fmt.Sprint(f.SPort))
 		}
 	}
-	if n == 0 {
+	if n == 0 || now == n && int64(valid) == e.W5.Valid-e.W5.App && int64(failed) == e.W5.Timeout+e.W5.Unreach {
 		return ""
 	}
 	l := strings.Join(ports, ",")
@@ -1230,6 +1240,9 @@ func RunVerdict(e core.EPSnap) string {
 	t := fmt.Sprintf("LOSS DURING THE RUN on %d of %d flows (sport %s)", n, len(e.Flows), l)
 	if down > 0 {
 		t += fmt.Sprintf(", %d of them DOWN for a time", down)
+	}
+	if failed > 0 {
+		t += fmt.Sprintf("; %d of %d probes failed (%.1f%%)", failed, valid, 100*float64(failed)/float64(valid))
 	}
 	return t + "."
 }
@@ -1286,6 +1299,11 @@ func Losses(w io.Writer, e core.EPSnap, names Names) {
 			fmt.Fprintf(w, " (%d losing flows have no known route)", s.NoRoute)
 		}
 		fmt.Fprintln(w)
+	}
+	if L.AllAfter > 0 {
+		fmt.Fprintf(w, "    ! all flows began to lose probes %.0f s after the start, and the target had answered before. This can be an outage, or\n"+
+			"      the target (or a firewall before it) dropping the probes themselves: mpmtr sends SYNs and completes no connection.\n"+
+			"      To tell them apart, make ordinary connections (curl) during a run, and repeat with fewer probes (--flows 1 -i 5).\n", L.AllAfter)
 	}
 }
 

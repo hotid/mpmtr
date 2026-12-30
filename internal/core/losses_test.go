@@ -141,3 +141,36 @@ func TestMergeBursts(t *testing.T) {
 		t.Errorf("%d bursts, %d dropped, %d in all", len(l.bursts), l.dropped, len(l.all()))
 	}
 }
+
+// Every flow loses its probes soon after an answered start: the report says
+// that this may be the target's reaction to the probes. Not when the loss
+// comes later, when some flows are fine, or when nothing ever answered.
+func TestAllFlowsLostSoonAfterStart(t *testing.T) {
+	run := func(from, to time.Duration, part, dead bool) float64 {
+		cfg := simpleCfg()
+		cfg.Flows, cfg.ReportCount = 7, 60
+		s := newSim(t, cfg, func(f *Flow, now Mono) *simPath {
+			p := *linear(3, 10*time.Millisecond)
+			if dead || now >= Mono(from) && now < Mono(to) && !(part && f.SPort()%2 == 0) {
+				p.loss = 1
+			}
+			return &p
+		})
+		s.add(16)
+		s.run(100 * time.Second)
+		s.c.EvaluateNow()
+		return s.c.Snapshot(SnapOpts{Run: true, Only: AllEndpoints}).Endpoints[0].Losses.AllAfter
+	}
+	if d := run(8*time.Second, 20*time.Second, false, false); d < 7 || d > 9 {
+		t.Errorf("all flows from 8 s on: %v", d)
+	}
+	for name, d := range map[string]float64{
+		"later":          run(45*time.Second, 55*time.Second, false, false),
+		"half the flows": run(8*time.Second, 20*time.Second, true, false),
+		"dead target":    run(0, 0, false, true),
+	} {
+		if d != 0 {
+			t.Errorf("%s: %v", name, d)
+		}
+	}
+}

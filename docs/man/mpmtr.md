@@ -148,8 +148,8 @@ Source ports measured per route (default 1). One port per route answers
 problem of a single 5-tuple (one LAG member, state on a middlebox). The
 number of routes multiplies it: 7 routes with **--flows 4** are 28
 ports, 28 SYN/s at the default interval. Report mode prints the number
-to standard error once the routes are known (when standard error is a
-terminal, with *N* above 1, or when the probes will not be done before
+to standard error once the routes are known (when more than *N* ports
+are measured, or when the probes will not be done before
 **--report-timeout**). With **--no-discovery**: ports measured in total.
 
 **--sport-range** *A-B*  
@@ -614,7 +614,9 @@ failure rate over the run is above 2 % with 30 or more valid probes, or
 when it was DOWN for a time; DOWN when it never answered. **LOST** is
 failed/valid probes of the run, **MAXRUN** the most failures in a row;
 the columns after them cover the last 5 min and start over when a flow
-comes back from DOWN. In JSON: **run** of a flow.
+comes back from DOWN. In JSON: **run** of a flow. The verdict gives the
+numbers of the whole run first, and then the state at the end, when the
+two differ.
 
 **losses over the run** (JSON: **losses**) lists the bursts, 3 or more
 failures in a row on a flow, by time: bursts of different flows that
@@ -974,6 +976,15 @@ mpmtr --asn --ix --geoip GeoLite2-Country.mmdb example.com
 - Probing one 4-tuple repeatedly interacts with middlebox and server TCP
   state. **mpmtr** detects what it can see and excludes it from loss,
   but an invisible middlebox policy can still bias results.
+
+- A target, or a firewall before it, may drop the probes themselves:
+  they are SYNs whose connections are never completed. It looks like
+  loss. When every flow (3 or more) begins to lose probes within 30 s of
+  a start that was answered, the report points out this possibility
+  (JSON: **all_flows_lost_after_s** in **losses**); it cannot tell it
+  from an outage. Make ordinary connections (**curl**) during a run to
+  compare. **--app** does not serve for that: its checks start only
+  after an answered probe of the port.
 
 - One of those exclusions delays DOWN in a rare case. When the RST that
   ends a probe's handshake is lost, the server keeps the half-open

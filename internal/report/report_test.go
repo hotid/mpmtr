@@ -121,7 +121,7 @@ func TestReportLosses(t *testing.T) {
 	Text(&b, &core.Snapshot{Endpoints: []core.EPSnap{e}}, nil, "")
 	out := b.String()
 	for _, want := range []string{
-		"VERDICT t: LOSS DURING THE RUN on 1 of 2 flows (sport 20022), 1 of them DOWN for a time. At the end: OK:",
+		"VERDICT t: LOSS DURING THE RUN on 1 of 2 flows (sport 20022), 1 of them DOWN for a time; 6 of 80 probes failed (7.5%). At the end: OK:",
 		"12:00:10–12:00:17  2 of 28 flows (F23,F24), up to 2 at once, 12 probes lost",
 		"the last router all 2 losing flows (2 routes) share: 192.0.2.183, TTL 9; 16 of 16 flows without loss pass it too",
 		"F23   20022  OK        LOSS          6/40      6  ",
@@ -139,5 +139,37 @@ func TestReportLosses(t *testing.T) {
 	Text(&b, &core.Snapshot{Endpoints: []core.EPSnap{e}}, nil, "")
 	if out := b.String(); strings.Contains(out, "MAXRUN") || strings.Contains(out, "DURING THE RUN") {
 		t.Errorf("run columns without a run summary:\n%s", out)
+	}
+}
+
+// The verdict has the numbers of the whole run when the windows leave part of
+// it out, and only then.
+func TestRunVerdictNumbers(t *testing.T) {
+	fl := func(state core.FState, failed, valid uint64) core.FlowSnap {
+		return core.FlowSnap{SPort: 20000, State: state, Run: core.RunSnap{State: core.FLoss, Valid: valid, Failed: failed, Downs: 1}}
+	}
+	e := core.EPSnap{State: core.EPLoss, Losses: &core.LossSummary{Lost: 40},
+		Flows: []core.FlowSnap{fl(core.FDown, 20, 45), fl(core.FUnknown, 20, 45)}, W5: core.WinSnap{Valid: 50, Timeout: 20}}
+	want := "LOSS DURING THE RUN on 2 of 2 flows (sport 20000,20000), 2 of them DOWN for a time; 40 of 90 probes failed (44.4%)."
+	if got := RunVerdict(e); got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	e.Flows[1].State, e.W5 = core.FLoss, core.WinSnap{Valid: 95, Timeout: 38, Unreach: 2, App: 5} // 5 application checks
+	if got := RunVerdict(e); got != "" {
+		t.Errorf("the same numbers twice: %q", got)
+	}
+}
+
+func TestReportAllFlowsLost(t *testing.T) {
+	var b strings.Builder
+	L := &core.LossSummary{Lost: 10, AllAfter: 8.2}
+	Losses(&b, core.EPSnap{Losses: L}, nil)
+	if !strings.Contains(b.String(), "all flows began to lose probes 8 s after the start") {
+		t.Errorf("no hint:\n%s", b.String())
+	}
+	b.Reset()
+	L.AllAfter = 0
+	if Losses(&b, core.EPSnap{Losses: L}, nil); strings.Contains(b.String(), "after the start") {
+		t.Errorf("hint without its reason:\n%s", b.String())
 	}
 }
